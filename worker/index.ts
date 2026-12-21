@@ -10,6 +10,11 @@ import {
   decomposeCharacterPipeline,
   regenerateSinglePartByRole,
 } from '../server/nanoBanana.js';
+import {
+  generatePersonaFromImage,
+  listAvailableChatModels,
+  streamCharacterChat,
+} from '../server/characterChat.js';
 
 interface Fetcher {
   fetch(input: Request | string, init?: RequestInit): Promise<Response>;
@@ -25,6 +30,7 @@ export interface WorkerEnv {
   IMAGE_MODEL?: string;
   LAYER_MODEL?: string;
   VISION_MODEL?: string;
+  CHAT_MODEL?: string;
 }
 
 interface WorkerExecutionContext {
@@ -38,7 +44,7 @@ const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
   'Access-Control-Allow-Headers':
-    'Content-Type, x-api-provider, x-api-key, x-gemini-api-key, x-api-base-url, x-image-model, x-layer-model, x-vision-model',
+    'Content-Type, x-api-provider, x-api-key, x-gemini-api-key, x-api-base-url, x-image-model, x-layer-model, x-vision-model, x-chat-model',
 };
 
 function jsonResponse(data: unknown, status = 200): Response {
@@ -103,6 +109,12 @@ function resolveProviderConfig(
     env.VISION_MODEL?.trim() ||
     undefined;
 
+  const chatModel =
+    bodyOverride?.chatModel?.trim() ||
+    request.headers.get('x-chat-model')?.trim() ||
+    env.CHAT_MODEL?.trim() ||
+    undefined;
+
   return {
     provider,
     apiKey: headerKey || envKey,
@@ -110,6 +122,7 @@ function resolveProviderConfig(
     imageModel,
     layerModel,
     visionModel,
+    chatModel,
   };
 }
 
@@ -161,6 +174,7 @@ export default {
         model: resolved.imageModel,
         layerModel: resolved.layerModel,
         visionModel: resolved.visionModel,
+        chatModel: resolved.chatModel,
         hasServerKey,
         hasKey: Boolean(cfg.apiKey),
       });
@@ -417,6 +431,126 @@ export default {
           500
         );
       }
+    }
+
+    // POST /api/chat-models
+    if (url.pathname === '/api/chat-models' && request.method === 'POST') {
+      const body = await readJsonBody(request);
+      const cfg = resolveProviderConfig(request, env, body);
+      const errMsg = validateConfig(cfg);
+      if (errMsg) return jsonResponse({ ok: false, error: errMsg }, 401);
+
+      try {
+        const data = await listAvailableChatModels(cfg);
+        return jsonResponse({ ok: true, ...data });
+      } catch (err: any) {
+        console.error('[CF /api/chat-models]', err);
+        return jsonResponse(
+          { ok: false, error: formatUpstreamError(err, '获取可用对话模型列表失败。') },
+          500
+        );
+      }
+    }
+
+    // POST /api/generate-persona
+    if (url.pathname === '/api/generate-persona' && request.method === 'POST') {
+      const body = await readJsonBody(request);
+      const cfg = resolveProviderConfig(request, env, body);
+      const errMsg = validateConfig(cfg);
+      if (errMsg) return jsonResponse({ error: errMsg }, 401);
+
+      const { imageUrl, modelName, locale } = body;
+      if (!imageUrl || typeof imageUrl !== 'string') {
+        return jsonResponse({ error: '缺少角色立绘图片。' }, 400);
+      }
+
+      try {
+        const result = await generatePersonaFromImage(cfg, {
+          imageUrl,
+          modelName: typeof modelName === 'string' ? modelName : undefined,
+          locale: locale === 'en' || locale === 'ja' ? locale : 'zh',
+        });
+        return jsonResponse(result);
+      } catch (err: any) {
+        console.error('[CF /api/generate-persona]', err);
+        return jsonResponse(
+          { error: formatUpstreamError(err, 'AI 生成角色人设失败。') },
+          500
+        );
+      }
+    }
+
+    // POST /api/chat (SSE streaming)
+    if (url.pathname === '/api/chat' && request.method === 'POST') {
+      const body = await readJsonBody(request);
+      const cfg = resolveProviderConfig(request, env, body);
+      const errMsg = validateConfig(cfg);
+      if (errMsg) return jsonResponse({ error: errMsg }, 401);
+
+      const { persona, messages, locale } = body;
+      if (!persona || typeof persona !== 'object' || !persona.displayName) {
+        return jsonResponse({ error: '缺少角色人设信息。' }, 400);
+      }
+      if (!Array.isArray(messages) || messages.length === 0) {
+        return jsonResponse({ error: '缺少对话消息列表。' }, 400);
+      }
+
+      const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
+      const writer = writable.getWriter();
+      const encoder = new TextEncoder();
+
+      const sendEvent = async (payload: Record<string, unknown>) => {
+        try {
+          await writer.write(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
+        } catch {
+          // client disconnected
+        }
+      };
+
+      const keepaliveTimer = setInterval(() => {
+        void writer.write(encoder.encode(': keepalive\n\n')).catch(() => {});
+      }, 15_000);
+
+      const chatTask = (async () => {
+        try {
+          await streamCharacterChat(
+            cfg,
+            {
+              persona: persona as any,
+              messages: messages as any,
+              locale: locale === 'en' || locale === 'ja' ? locale : 'zh',
+            },
+            async (ev) => {
+              await sendEvent(ev as unknown as Record<string, unknown>);
+            }
+          );
+        } catch (err: any) {
+          console.error('[CF /api/chat]', err);
+          await sendEvent({
+            type: 'error',
+            error: formatUpstreamError(err, '角色对话流出错。'),
+          });
+        } finally {
+          clearInterval(keepaliveTimer);
+          try {
+            await writer.close();
+          } catch {
+            // already closed
+          }
+        }
+      })();
+
+      ctx.waitUntil(chatTask);
+
+      return new Response(readable, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+          ...CORS_HEADERS,
+        },
+      });
     }
 
     return jsonResponse({ error: 'Not Found' }, 404);

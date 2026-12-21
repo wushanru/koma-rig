@@ -1,4 +1,11 @@
-import type { AvatarLandmarks, DecomposeProgressEvent, PartRole, RectNorm, RigPart } from '../types/rig';
+import type {
+  AvatarLandmarks,
+  CharacterPersona,
+  DecomposeProgressEvent,
+  PartRole,
+  RectNorm,
+  RigPart,
+} from '../types/rig';
 
 export type ApiProviderMode = 'relay' | 'google';
 
@@ -9,6 +16,7 @@ export interface ApiConnectionConfig {
   imageModel: string;
   layerModel: string;
   visionModel: string;
+  chatModel: string;
 }
 
 export interface RelayProfile {
@@ -17,12 +25,14 @@ export interface RelayProfile {
   imageModel: string;
   layerModel: string;
   visionModel: string;
+  chatModel: string;
 }
 
 export interface GoogleProfile {
   apiKey: string;
   imageModel: string;
   visionModel: string;
+  chatModel: string;
 }
 
 export interface StoredApiProfiles {
@@ -35,6 +45,20 @@ const LEGACY_KEY_STORAGE = 'nano_live2d_gemini_api_key';
 const LEGACY_CONFIG_V3 = 'nano_live2d_api_config_v3';
 const PROFILES_STORAGE = 'nano_live2d_api_profiles_v4';
 
+export const RELAY_CHAT_MODEL_PRESETS = [
+  'deepseek/deepseek-v4.1-flash-1017',
+  'deepseek/deepseek-chat',
+  'google/gemini-2.5-flash',
+  'anthropic/claude-sonnet-4',
+  'openai/gpt-4o-mini',
+];
+
+export const GOOGLE_CHAT_MODEL_PRESETS = [
+  'gemini-3.8-flash',
+  'gemini-2.5-flash',
+  'gemini-2.5-pro',
+];
+
 export const RELAY_PRESETS = [
   {
     label: 'VibeShell（默认）',
@@ -42,6 +66,7 @@ export const RELAY_PRESETS = [
     layerModel: 'google/nano-banana-3-layer-decomposition',
     imageModel: 'google/gemini-nano-banana-3',
     visionModel: 'deepseek/deepseek-v4.1-flash-1017',
+    chatModel: 'deepseek/deepseek-v4.1-flash-1017',
   },
 ];
 
@@ -54,6 +79,7 @@ export const PROVIDER_DEFAULTS: Record<
     layerModel: string;
     imageModel: string;
     visionModel: string;
+    chatModel: string;
     keyUrl: string;
     keyUrlLabel: string;
     keyPlaceholder: string;
@@ -68,6 +94,7 @@ export const PROVIDER_DEFAULTS: Record<
     layerModel: 'google/nano-banana-3-layer-decomposition',
     imageModel: 'google/gemini-nano-banana-3',
     visionModel: 'deepseek/deepseek-v4.1-flash-1017',
+    chatModel: 'deepseek/deepseek-v4.1-flash-1017',
     keyUrl: 'https://vibeshell.ai/relay/',
     keyUrlLabel: '前往 VibeShell 领取免费额度',
     keyPlaceholder: 'sk-vs-...',
@@ -81,6 +108,7 @@ export const PROVIDER_DEFAULTS: Record<
     layerModel: '',
     imageModel: 'gemini-nano-banana-3',
     visionModel: 'gemini-3.8-flash',
+    chatModel: 'gemini-3.8-flash',
     keyUrl: 'https://aistudio.google.com/apikey',
     keyUrlLabel: '前往 Google AI Studio 获取 Key',
     keyPlaceholder: 'AIzaSy...',
@@ -98,11 +126,13 @@ export function getDefaultProfiles(): StoredApiProfiles {
       layerModel: PROVIDER_DEFAULTS.relay.layerModel,
       imageModel: PROVIDER_DEFAULTS.relay.imageModel,
       visionModel: PROVIDER_DEFAULTS.relay.visionModel,
+      chatModel: PROVIDER_DEFAULTS.relay.chatModel,
     },
     google: {
       apiKey: '',
       imageModel: PROVIDER_DEFAULTS.google.imageModel,
       visionModel: PROVIDER_DEFAULTS.google.visionModel,
+      chatModel: PROVIDER_DEFAULTS.google.chatModel,
     },
   };
 }
@@ -137,6 +167,10 @@ export function getStoredApiProfiles(): StoredApiProfiles {
             typeof parsed?.relay?.visionModel === 'string' && parsed.relay.visionModel.trim()
               ? parsed.relay.visionModel
               : defaults.relay.visionModel,
+          chatModel:
+            typeof parsed?.relay?.chatModel === 'string' && parsed.relay.chatModel.trim()
+              ? parsed.relay.chatModel
+              : defaults.relay.chatModel,
         },
         google: {
           apiKey: typeof parsed?.google?.apiKey === 'string' ? parsed.google.apiKey : '',
@@ -148,6 +182,10 @@ export function getStoredApiProfiles(): StoredApiProfiles {
             typeof parsed?.google?.visionModel === 'string' && parsed.google.visionModel.trim()
               ? parsed.google.visionModel
               : defaults.google.visionModel,
+          chatModel:
+            typeof parsed?.google?.chatModel === 'string' && parsed.google.chatModel.trim()
+              ? parsed.google.chatModel
+              : defaults.google.chatModel,
         },
       };
     }
@@ -200,11 +238,13 @@ export function setStoredApiProfiles(profiles: StoredApiProfiles): void {
         layerModel: (profiles.relay.layerModel ?? '').trim(),
         imageModel: profiles.relay.imageModel.trim() || defaults.relay.imageModel,
         visionModel: profiles.relay.visionModel.trim() || defaults.relay.visionModel,
+        chatModel: profiles.relay.chatModel.trim() || defaults.relay.chatModel,
       },
       google: {
         apiKey: profiles.google.apiKey.trim(),
         imageModel: profiles.google.imageModel.trim() || defaults.google.imageModel,
         visionModel: profiles.google.visionModel.trim() || defaults.google.visionModel,
+        chatModel: profiles.google.chatModel.trim() || defaults.google.chatModel,
       },
     };
     localStorage.setItem(PROFILES_STORAGE, JSON.stringify(cleaned));
@@ -223,6 +263,7 @@ export function getActiveApiConfig(profiles?: StoredApiProfiles): ApiConnectionC
       layerModel: '',
       imageModel: p.google.imageModel,
       visionModel: p.google.visionModel,
+      chatModel: p.google.chatModel,
     };
   }
   return {
@@ -232,6 +273,7 @@ export function getActiveApiConfig(profiles?: StoredApiProfiles): ApiConnectionC
     layerModel: p.relay.layerModel ?? '',
     imageModel: p.relay.imageModel,
     visionModel: p.relay.visionModel,
+    chatModel: p.relay.chatModel,
   };
 }
 
@@ -250,6 +292,7 @@ function buildHeaders(override?: ApiConnectionConfig): HeadersInit {
   if (cfg.layerModel?.trim()) headers['x-layer-model'] = cfg.layerModel.trim();
   if (cfg.imageModel.trim()) headers['x-image-model'] = cfg.imageModel.trim();
   if (cfg.visionModel.trim()) headers['x-vision-model'] = cfg.visionModel.trim();
+  if (cfg.chatModel?.trim()) headers['x-chat-model'] = cfg.chatModel.trim();
   return headers;
 }
 
@@ -259,6 +302,7 @@ export interface HealthResponse {
   model: string;
   layerModel?: string | null;
   visionModel: string;
+  chatModel?: string;
   hasServerKey: boolean;
   hasKey: boolean;
 }
@@ -484,4 +528,138 @@ export async function regeneratePartApi(
     throw new Error(data?.error || '单部件重绘失败');
   }
   return data;
+}
+
+export interface ChatModelOption {
+  id: string;
+  ownedBy?: string;
+}
+
+export async function fetchChatModelsApi(
+  cfg?: ApiConnectionConfig
+): Promise<{ models: ChatModelOption[]; defaultModel: string }> {
+  const res = await fetch('/api/chat-models', {
+    method: 'POST',
+    headers: buildHeaders(cfg),
+    body: JSON.stringify(cfg ? { _overrideConfig: cfg } : {}),
+  });
+  const data = await res.json();
+  if (!res.ok || !data?.ok) {
+    throw new Error(data?.error || '获取可用对话模型列表失败');
+  }
+  return {
+    models: Array.isArray(data.models) ? data.models : [],
+    defaultModel: data.defaultModel || '',
+  };
+}
+
+export async function generatePersonaApi(
+  payload: {
+    imageUrl: string;
+    modelName?: string;
+    locale?: 'zh' | 'en' | 'ja';
+  },
+  signal?: AbortSignal
+): Promise<{ persona: Omit<CharacterPersona, 'modelId' | 'updatedAt'>; model: string }> {
+  const encodedImageUrl = await ensureImageDataUrl(payload.imageUrl);
+  const res = await fetch('/api/generate-persona', {
+    method: 'POST',
+    headers: buildHeaders(),
+    body: JSON.stringify({ ...payload, imageUrl: encodedImageUrl }),
+    signal,
+  });
+  const data = await res.json();
+  if (!res.ok || !data?.persona) {
+    throw new Error(data?.error || 'AI 生成角色人设失败');
+  }
+  return data;
+}
+
+export async function streamCharacterChatApi(
+  payload: {
+    persona: CharacterPersona;
+    messages: Array<{ role: 'user' | 'assistant'; content: string }>;
+    locale?: 'zh' | 'en' | 'ja';
+  },
+  onDelta: (chunk: string) => void,
+  signal?: AbortSignal
+): Promise<{ model?: string }> {
+  const res = await fetch('/api/chat', {
+    method: 'POST',
+    headers: buildHeaders(),
+    body: JSON.stringify(payload),
+    signal,
+  });
+
+  if (!res.ok) {
+    let errMsg = '对话请求失败';
+    try {
+      const json = await res.json();
+      if (json?.error) errMsg = json.error;
+    } catch {
+      // ignore
+    }
+    throw new Error(errMsg);
+  }
+
+  const reader = res.body?.getReader();
+  if (!reader) throw new Error('无法读取对话流式响应');
+
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let usedModel: string | undefined;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    const chunks = buffer.split('\n\n');
+    buffer = chunks.pop() || '';
+
+    for (const chunk of chunks) {
+      const line = chunk.trim();
+      if (!line.startsWith('data:')) continue;
+      const jsonStr = line.slice(5).trim();
+      if (!jsonStr) continue;
+      let ev: any = null;
+      try {
+        ev = JSON.parse(jsonStr);
+      } catch {
+        continue;
+      }
+      if (ev?.type === 'error' || ev?.error) {
+        throw new Error(ev.error || '对话生成出错');
+      }
+      if (ev?.type === 'delta' && typeof ev.text === 'string') {
+        onDelta(ev.text);
+      }
+      if (ev?.type === 'done' && typeof ev.model === 'string') {
+        usedModel = ev.model;
+      }
+    }
+  }
+
+  // Handle trailing SSE frame without terminating \n\n
+  const trailing = buffer.trim();
+  if (trailing.startsWith('data:')) {
+    try {
+      const ev = JSON.parse(trailing.slice(5).trim());
+      if (ev?.type === 'error' || ev?.error) {
+        throw new Error(ev.error || '对话生成出错');
+      }
+      if (ev?.type === 'delta' && typeof ev.text === 'string') {
+        onDelta(ev.text);
+      }
+      if (ev?.type === 'done' && typeof ev.model === 'string') {
+        usedModel = ev.model;
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message && !/JSON/i.test(err.message)) {
+        throw err;
+      }
+    }
+  }
+
+  return { model: usedModel };
 }

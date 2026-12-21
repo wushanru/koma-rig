@@ -14,12 +14,18 @@ import {
   ChevronUp,
   Copy,
   RotateCcw,
+  MessageSquare,
+  RefreshCw,
 } from 'lucide-react';
 import {
   type ApiProviderMode,
+  type ChatModelOption,
   type StoredApiProfiles,
+  GOOGLE_CHAT_MODEL_PRESETS,
   PROVIDER_DEFAULTS,
+  RELAY_CHAT_MODEL_PRESETS,
   RELAY_PRESETS,
+  fetchChatModelsApi,
   getActiveApiConfig,
   getDefaultProfiles,
   getStoredApiProfiles,
@@ -48,11 +54,16 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
   const [testResult, setTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
   const [savedToast, setSavedToast] = useState(false);
   const [resetToast, setResetToast] = useState(false);
+  const [isFetchingModels, setIsFetchingModels] = useState(false);
+  const [chatModelOptions, setChatModelOptions] = useState<ChatModelOption[]>([]);
+  const [chatModelError, setChatModelError] = useState<string | null>(null);
+  const [chatModelFilter, setChatModelFilter] = useState('');
 
   useEffect(() => {
     if (open) {
       setProfiles(getStoredApiProfiles());
       setTestResult(null);
+      setChatModelError(null);
     }
   }, [open]);
 
@@ -76,11 +87,37 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
 
   const handleProviderSwitch = (nextProvider: ApiProviderMode) => {
     setTestResult(null);
+    setChatModelOptions([]);
+    setChatModelError(null);
+    setChatModelFilter('');
     setProfiles((prev) => ({
       ...prev,
       activeProvider: nextProvider,
     }));
   };
+
+  const handleFetchChatModels = async () => {
+    setIsFetchingModels(true);
+    setChatModelError(null);
+    try {
+      const activeCfg = getActiveApiConfig(profiles);
+      const res = await fetchChatModelsApi(activeCfg);
+      setChatModelOptions(res.models);
+      if (res.models.length === 0) {
+        setChatModelError(t('api.chatModelsEmpty'));
+      }
+    } catch (err: any) {
+      setChatModelError(err?.message || t('api.chatModelsError'));
+    } finally {
+      setIsFetchingModels(false);
+    }
+  };
+
+  const filteredChatModels = chatModelFilter.trim()
+    ? chatModelOptions.filter((m) =>
+        m.id.toLowerCase().includes(chatModelFilter.trim().toLowerCase())
+      )
+    : chatModelOptions;
 
   const handleTest = async () => {
     setIsTesting(true);
@@ -294,6 +331,7 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
                                 layerModel: preset.layerModel,
                                 imageModel: preset.imageModel,
                                 visionModel: preset.visionModel,
+                                chatModel: preset.chatModel,
                               },
                             }))
                           }
@@ -356,6 +394,108 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
                   placeholder={t('api.relayKeyPlaceholder')}
                   className="w-full rounded-xl border border-[#DCD6C9] bg-[#FAF8F4] px-3.5 py-2.5 text-xs font-mono-num text-[#1A1917] placeholder:text-[#9E978D] focus:border-[#254EDB] focus:bg-white focus:outline-none"
                 />
+              </div>
+
+              {/* Chat Model Selection (always visible for VibeShell/Relay) */}
+              <div className="space-y-2 pt-2 border-t border-[#F0ECE3]">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <label className="text-xs font-semibold text-[#1A1917] inline-flex items-center gap-1.5">
+                    <MessageSquare className="w-3.5 h-3.5 text-[#254EDB]" />
+                    {t('api.chatModelLabel')}
+                  </label>
+                  <button
+                    type="button"
+                    onClick={handleFetchChatModels}
+                    disabled={isFetchingModels}
+                    className="inline-flex items-center gap-1 rounded-md border border-[#DCD6C9] bg-[#FAF8F4] hover:border-[#254EDB]/50 hover:text-[#254EDB] disabled:opacity-50 px-2 py-0.5 text-[10.5px] font-medium text-[#4C4843] transition cursor-pointer"
+                  >
+                    {isFetchingModels ? (
+                      <Loader2 className="w-3 h-3 animate-spin text-[#254EDB]" />
+                    ) : (
+                      <RefreshCw className="w-3 h-3" />
+                    )}
+                    {t('api.fetchChatModels')}
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  data-testid="relay-chat-model-input"
+                  value={profiles.relay.chatModel}
+                  onChange={(e) =>
+                    setProfiles((p) => ({
+                      ...p,
+                      relay: { ...p.relay, chatModel: e.target.value },
+                    }))
+                  }
+                  placeholder="deepseek/deepseek-v4.1-flash-1017"
+                  className="w-full rounded-xl border border-[#DCD6C9] bg-[#FAF8F4] px-3.5 py-2 text-xs font-mono-num text-[#1A1917] placeholder:text-[#9E978D] focus:border-[#254EDB] focus:bg-white focus:outline-none"
+                />
+                <div className="flex flex-wrap gap-1.5">
+                  {RELAY_CHAT_MODEL_PRESETS.map((modelId) => {
+                    const active = profiles.relay.chatModel.trim() === modelId;
+                    return (
+                      <button
+                        key={modelId}
+                        type="button"
+                        onClick={() =>
+                          setProfiles((p) => ({
+                            ...p,
+                            relay: { ...p.relay, chatModel: modelId },
+                          }))
+                        }
+                        className={`rounded-md border px-2 py-0.5 text-[10px] font-mono-num transition cursor-pointer ${
+                          active
+                            ? 'border-[#254EDB] bg-[#254EDB]/10 text-[#254EDB] font-semibold'
+                            : 'border-[#E5E0D6] bg-[#FAF8F4] text-[#5D5851] hover:border-[#254EDB]/40'
+                        }`}
+                      >
+                        {modelId}
+                      </button>
+                    );
+                  })}
+                </div>
+                {chatModelError && (
+                  <p className="text-[11px] text-[#C2471B]">{chatModelError}</p>
+                )}
+                {chatModelOptions.length > 0 && (
+                  <div className="rounded-xl border border-[#E5E0D6] bg-[#FAF8F4] p-2 space-y-1.5">
+                    {chatModelOptions.length > 8 && (
+                      <input
+                        type="text"
+                        value={chatModelFilter}
+                        onChange={(e) => setChatModelFilter(e.target.value)}
+                        placeholder={t('api.chatModelFilter')}
+                        className="w-full rounded-lg border border-[#DCD6C9] bg-white px-2.5 py-1 text-[11px] text-[#1A1917] placeholder:text-[#9E978D] focus:border-[#254EDB] focus:outline-none"
+                      />
+                    )}
+                    <div className="max-h-36 overflow-y-auto atelier-scroll space-y-0.5 pr-1">
+                      {filteredChatModels.map((m) => {
+                        const selected = profiles.relay.chatModel.trim() === m.id;
+                        return (
+                          <button
+                            key={m.id}
+                            type="button"
+                            onClick={() =>
+                              setProfiles((p) => ({
+                                ...p,
+                                relay: { ...p.relay, chatModel: m.id },
+                              }))
+                            }
+                            className={`w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11px] font-mono-num transition cursor-pointer ${
+                              selected
+                                ? 'bg-[#254EDB] text-white font-semibold'
+                                : 'text-[#2A2825] hover:bg-white'
+                            }`}
+                          >
+                            <span className="truncate">{m.id}</span>
+                            {selected && <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+                <p className="text-[10.5px] text-[#7A746C]">{t('api.chatModelHint')}</p>
               </div>
 
               {/* Advanced Models for Relay */}
@@ -482,6 +622,52 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
                   placeholder={t('api.googleKeyPlaceholder')}
                   className="w-full rounded-xl border border-[#DCD6C9] bg-[#FAF8F4] px-3.5 py-2.5 text-xs font-mono-num text-[#1A1917] placeholder:text-[#9E978D] focus:border-[#254EDB] focus:bg-white focus:outline-none"
                 />
+              </div>
+
+              {/* Chat Model Selection for Google Official */}
+              <div className="space-y-2 pt-2 border-t border-[#F0ECE3]">
+                <label className="text-xs font-semibold text-[#1A1917] inline-flex items-center gap-1.5">
+                  <MessageSquare className="w-3.5 h-3.5 text-[#254EDB]" />
+                  {t('api.chatModelLabel')}
+                </label>
+                <input
+                  type="text"
+                  data-testid="google-chat-model-input"
+                  value={profiles.google.chatModel}
+                  onChange={(e) =>
+                    setProfiles((p) => ({
+                      ...p,
+                      google: { ...p.google, chatModel: e.target.value },
+                    }))
+                  }
+                  placeholder="gemini-3.8-flash"
+                  className="w-full rounded-xl border border-[#DCD6C9] bg-[#FAF8F4] px-3.5 py-2 text-xs font-mono-num text-[#1A1917] placeholder:text-[#9E978D] focus:border-[#254EDB] focus:bg-white focus:outline-none"
+                />
+                <div className="flex flex-wrap gap-1.5">
+                  {GOOGLE_CHAT_MODEL_PRESETS.map((modelId) => {
+                    const active = profiles.google.chatModel.trim() === modelId;
+                    return (
+                      <button
+                        key={modelId}
+                        type="button"
+                        onClick={() =>
+                          setProfiles((p) => ({
+                            ...p,
+                            google: { ...p.google, chatModel: modelId },
+                          }))
+                        }
+                        className={`rounded-md border px-2 py-0.5 text-[10px] font-mono-num transition cursor-pointer ${
+                          active
+                            ? 'border-[#254EDB] bg-[#254EDB]/10 text-[#254EDB] font-semibold'
+                            : 'border-[#E5E0D6] bg-[#FAF8F4] text-[#5D5851] hover:border-[#254EDB]/40'
+                        }`}
+                      >
+                        {modelId}
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="text-[10.5px] text-[#7A746C]">{t('api.chatModelHint')}</p>
               </div>
 
               {/* Advanced Models for Google */}

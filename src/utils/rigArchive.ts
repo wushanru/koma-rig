@@ -2,12 +2,54 @@ import JSZip from 'jszip';
 import type {
   AvatarLandmarks,
   AvatarModel,
+  CharacterPersona,
+  ChatMessage,
+  ExpressionId,
+  GazeTarget,
+  MotionId,
   PartRole,
+  PerformanceBeat,
   Point2D,
   RectNorm,
   RigPart,
+  SpeechTone,
 } from '../types/rig';
 import { DEFAULT_PRESET_MODEL, isBuiltinPresetId } from '../engine/defaultPreset';
+
+export interface ModelMemoryBundle {
+  persona?: CharacterPersona | null;
+  chatMessages?: ChatMessage[];
+}
+
+export interface ImportedModelBundle {
+  model: AvatarModel;
+  persona?: CharacterPersona;
+  chatMessages?: ChatMessage[];
+}
+
+const VALID_EXPRESSIONS = new Set<ExpressionId>([
+  'normal',
+  'tsun',
+  'blush',
+  'wink',
+  'surprised',
+  'sleepy',
+]);
+
+const VALID_MOTIONS = new Set<MotionId>([
+  'nod',
+  'tilt',
+  'talk',
+  'breeze',
+  'bounce',
+  'shake',
+  'shy',
+  'laugh',
+  'sigh',
+]);
+
+const VALID_TONES = new Set<SpeechTone>(['soft', 'normal', 'excited', 'playful']);
+const VALID_GAZES = new Set<GazeTarget>(['center', 'away', 'up', 'down']);
 
 const VALID_ROLES = new Set<PartRole>([
   'back_hair',
@@ -58,11 +100,17 @@ function triggerBlobDownload(blob: Blob, filename: string): void {
 
 /**
  * Populate a JSZip folder with a single KomaRig v1 model bundle:
- * - rig.model.json
+ * - rig.model.json (always backwards-compatible with komarig/v1)
+ * - persona.json (optional character persona definition)
+ * - chat_history.json (optional user ↔ character conversation memory)
  * - source.png
  * - parts/<zIndex>_<role>.png
  */
-async function writeModelToZipFolder(folder: JSZip, model: AvatarModel): Promise<void> {
+async function writeModelToZipFolder(
+  folder: JSZip,
+  model: AvatarModel,
+  memory?: ModelMemoryBundle
+): Promise<void> {
   const partsFolder = folder.folder('parts')!;
   const usedNames = new Set<string>();
   const manifestParts = [];
@@ -111,6 +159,61 @@ async function writeModelToZipFolder(folder: JSZip, model: AvatarModel): Promise
     }
   }
 
+  const normalizedPersona = memory?.persona
+    ? {
+        ...memory.persona,
+        modelId: model.id,
+        updatedAt: memory.persona.updatedAt || Date.now(),
+      }
+    : undefined;
+
+  const normalizedMessages =
+    memory?.chatMessages && memory.chatMessages.length > 0
+      ? memory.chatMessages.filter(
+          (m) => (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string'
+        )
+      : [];
+
+  if (normalizedPersona) {
+    folder.file(
+      'persona.json',
+      JSON.stringify(
+        {
+          schema: 'komarig-persona/v1',
+          ...normalizedPersona,
+        },
+        null,
+        2
+      )
+    );
+  }
+
+  let chatHistoryMeta: { file: string; messageCount: number; updatedAt: string } | undefined;
+  if (normalizedMessages.length > 0) {
+    const lastTs =
+      normalizedMessages[normalizedMessages.length - 1]?.timestamp || Date.now();
+    chatHistoryMeta = {
+      file: 'chat_history.json',
+      messageCount: normalizedMessages.length,
+      updatedAt: new Date(lastTs).toISOString(),
+    };
+    folder.file(
+      'chat_history.json',
+      JSON.stringify(
+        {
+          schema: 'komarig-chat/v1',
+          modelId: model.id,
+          modelName: model.name,
+          exportedAt: new Date().toISOString(),
+          messageCount: normalizedMessages.length,
+          messages: normalizedMessages,
+        },
+        null,
+        2
+      )
+    );
+  }
+
   const rigJson = {
     schema: 'komarig/v1',
     generator: 'KomaRig (Gemini Nano Banana 3)',
@@ -123,27 +226,34 @@ async function writeModelToZipFolder(folder: JSZip, model: AvatarModel): Promise
     ...(model.modelNote ? { modelNote: model.modelNote } : {}),
     landmarks: model.landmarks,
     parts: manifestParts,
+    ...(normalizedPersona ? { persona: normalizedPersona } : {}),
+    ...(chatHistoryMeta ? { chatHistory: chatHistoryMeta } : {}),
   };
 
   folder.file('rig.model.json', JSON.stringify(rigJson, null, 2));
 }
 
 /**
- * Export a single rigged Live2D model as a KomaRig ZIP bundle.
+ * Export a single rigged Live2D model (plus optional persona & chat memory) as a KomaRig ZIP bundle.
  */
-export async function exportRigBundleZip(model: AvatarModel): Promise<void> {
+export async function exportRigBundleZip(
+  model: AvatarModel,
+  memory?: ModelMemoryBundle
+): Promise<void> {
   const zip = new JSZip();
-  await writeModelToZipFolder(zip, model);
+  await writeModelToZipFolder(zip, model, memory);
   const content = await zip.generateAsync({ type: 'blob' });
   const safeName = sanitizeFileSegment(model.name, 'komarig_avatar');
   triggerBlobDownload(content, `${safeName}_parts.zip`);
 }
 
 /**
- * Export all history models into a single portable backup ZIP archive.
+ * Export all history models (with their personas and chat histories) into a single portable backup ZIP archive.
  */
-export async function exportHistoryBackupZip(models: AvatarModel[]): Promise<void> {
-  if (models.length === 0) {
+export async function exportHistoryBackupZip(
+  items: Array<AvatarModel | { model: AvatarModel; memory?: ModelMemoryBundle }>
+): Promise<void> {
+  if (items.length === 0) {
     throw new Error('当前没有可导出的历史角色记录');
   }
 
@@ -151,11 +261,13 @@ export async function exportHistoryBackupZip(models: AvatarModel[]): Promise<voi
   const modelsRoot = zip.folder('models')!;
   const manifestModels: Array<{ id: string; name: string; folder: string }> = [];
 
-  for (let i = 0; i < models.length; i++) {
-    const model = models[i];
+  for (let i = 0; i < items.length; i++) {
+    const entry = items[i];
+    const model = 'model' in entry ? entry.model : entry;
+    const memory = 'model' in entry ? entry.memory : undefined;
     const folderName = `${String(i + 1).padStart(2, '0')}_${sanitizeFileSegment(model.name, 'avatar')}_${i + 1}`;
     const subFolder = modelsRoot.folder(folderName)!;
-    await writeModelToZipFolder(subFolder, model);
+    await writeModelToZipFolder(subFolder, model, memory);
     manifestModels.push({
       id: model.id,
       name: model.name,
@@ -295,11 +407,124 @@ async function readZipBlobUrl(zip: JSZip, fullPath: string, mimeFallback = 'imag
   return URL.createObjectURL(typedBlob);
 }
 
+function normalizeExpression(raw: unknown): ExpressionId | undefined {
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase() as ExpressionId;
+    if (VALID_EXPRESSIONS.has(clean)) return clean;
+  }
+  return undefined;
+}
+
+function normalizeMotion(raw: unknown): MotionId | undefined {
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase() as MotionId;
+    if (VALID_MOTIONS.has(clean)) return clean;
+  }
+  return undefined;
+}
+
+function normalizeTone(raw: unknown): SpeechTone | undefined {
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase() as SpeechTone;
+    if (VALID_TONES.has(clean)) return clean;
+  }
+  return undefined;
+}
+
+function normalizeGaze(raw: unknown): GazeTarget | undefined {
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase() as GazeTarget;
+    if (VALID_GAZES.has(clean)) return clean;
+  }
+  return undefined;
+}
+
+function normalizeBeats(raw: unknown): PerformanceBeat[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const beats: PerformanceBeat[] = [];
+  for (const b of raw) {
+    if (!b || typeof b !== 'object') continue;
+    const item = b as Record<string, unknown>;
+    const charIndex =
+      typeof item.charIndex === 'number' && Number.isFinite(item.charIndex)
+        ? Math.max(0, Math.floor(item.charIndex))
+        : 0;
+    const expression = normalizeExpression(item.expression);
+    const motion = normalizeMotion(item.motion);
+    const tone = normalizeTone(item.tone);
+    const gaze = normalizeGaze(item.gaze);
+    if (expression || motion || tone || gaze) {
+      beats.push({ charIndex, expression, motion, tone, gaze });
+    }
+  }
+  return beats.length > 0 ? beats : undefined;
+}
+
+function normalizePersona(raw: any, modelId: string, fallbackName: string): CharacterPersona | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const displayName =
+    typeof raw.displayName === 'string' && raw.displayName.trim()
+      ? raw.displayName.trim()
+      : fallbackName;
+  const hasMeaningfulField = Boolean(
+    raw.displayName ||
+      raw.tagline ||
+      raw.personality ||
+      raw.speakingStyle ||
+      raw.backstory ||
+      raw.greeting
+  );
+  if (!hasMeaningfulField) return undefined;
+  return {
+    modelId,
+    displayName,
+    tagline: typeof raw.tagline === 'string' ? raw.tagline : '',
+    personality: typeof raw.personality === 'string' ? raw.personality : '',
+    speakingStyle: typeof raw.speakingStyle === 'string' ? raw.speakingStyle : '',
+    backstory: typeof raw.backstory === 'string' ? raw.backstory : '',
+    userCallName: typeof raw.userCallName === 'string' && raw.userCallName.trim() ? raw.userCallName.trim() : '你',
+    greeting: typeof raw.greeting === 'string' ? raw.greeting : '',
+    greetingExpression: normalizeExpression(raw.greetingExpression) || 'normal',
+    sampleDialogue: typeof raw.sampleDialogue === 'string' ? raw.sampleDialogue : undefined,
+    updatedAt: normalizeCreatedAt(raw.updatedAt),
+  };
+}
+
+function normalizeChatMessages(raw: any): ChatMessage[] {
+  const arr = Array.isArray(raw)
+    ? raw
+    : Array.isArray(raw?.messages)
+    ? raw.messages
+    : [];
+  const result: ChatMessage[] = [];
+  for (let i = 0; i < arr.length; i++) {
+    const item = arr[i];
+    if (!item || typeof item !== 'object') continue;
+    if (item.role !== 'user' && item.role !== 'assistant') continue;
+    if (typeof item.content !== 'string' || !item.content.trim()) continue;
+    result.push({
+      id:
+        typeof item.id === 'string' && item.id.trim()
+          ? item.id.trim()
+          : `msg-${Date.now()}-${i}`,
+      role: item.role,
+      content: item.content,
+      expression: normalizeExpression(item.expression),
+      motion: normalizeMotion(item.motion),
+      tone: normalizeTone(item.tone),
+      gaze: normalizeGaze(item.gaze),
+      beats: normalizeBeats(item.beats),
+      timestamp: normalizeCreatedAt(item.timestamp),
+    });
+  }
+  return result;
+}
+
 async function parseSingleModelFromZip(
   zip: JSZip,
   prefix: string,
   fallbackName: string
-): Promise<AvatarModel> {
+): Promise<ImportedModelBundle> {
   const manifestPath = joinZipPath(prefix, 'rig.model.json');
   const manifestEntry = zip.file(manifestPath);
   if (!manifestEntry) {
@@ -367,7 +592,7 @@ async function parseSingleModelFromZip(
       ? rawId
       : `imp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
-  return {
+  const model: AvatarModel = {
     id: uniqueId,
     name:
       typeof rigJson?.name === 'string' && rigJson.name.trim()
@@ -382,9 +607,43 @@ async function parseSingleModelFromZip(
     createdAt: normalizeCreatedAt(rigJson?.createdAt),
     modelNote: typeof rigJson?.modelNote === 'string' ? rigJson.modelNote : '从 KomaRig 资产包导入',
   };
+
+  let rawPersona: any = rigJson?.persona;
+  const personaEntry = zip.file(joinZipPath(prefix, 'persona.json'));
+  if (personaEntry) {
+    try {
+      rawPersona = JSON.parse(await personaEntry.async('text'));
+    } catch {
+      // fall back to embedded rigJson.persona
+    }
+  }
+  const persona = normalizePersona(rawPersona, model.id, model.name);
+
+  let chatMessages: ChatMessage[] = [];
+  const chatFileRel =
+    typeof rigJson?.chatHistory?.file === 'string' && rigJson.chatHistory.file.trim()
+      ? rigJson.chatHistory.file.trim()
+      : 'chat_history.json';
+  const chatEntry = zip.file(joinZipPath(prefix, chatFileRel));
+  if (chatEntry) {
+    try {
+      const parsedChat = JSON.parse(await chatEntry.async('text'));
+      chatMessages = normalizeChatMessages(parsedChat);
+    } catch {
+      // ignore corrupted chat history without blocking rig import
+    }
+  } else if (Array.isArray(rigJson?.chatMessages)) {
+    chatMessages = normalizeChatMessages(rigJson.chatMessages);
+  }
+
+  return {
+    model,
+    persona,
+    chatMessages: chatMessages.length > 0 ? chatMessages : undefined,
+  };
 }
 
-function parseSingleModelFromJson(rawText: string, fallbackName: string): AvatarModel {
+function parseSingleModelFromJson(rawText: string, fallbackName: string): ImportedModelBundle {
   let rigJson: any;
   try {
     rigJson = JSON.parse(rawText);
@@ -428,7 +687,7 @@ function parseSingleModelFromJson(rawText: string, fallbackName: string): Avatar
     throw new Error('JSON 文件中没有内联图片数据，请导入完整的 .zip 资产包。');
   }
 
-  return {
+  const model: AvatarModel = {
     id: `imp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     name:
       typeof rigJson?.name === 'string' && rigJson.name.trim()
@@ -446,15 +705,24 @@ function parseSingleModelFromJson(rawText: string, fallbackName: string): Avatar
     createdAt: normalizeCreatedAt(rigJson?.createdAt),
     modelNote: typeof rigJson?.modelNote === 'string' ? rigJson.modelNote : '从 JSON 模型导入',
   };
+
+  const persona = normalizePersona(rigJson?.persona, model.id, model.name);
+  const chatMessages = normalizeChatMessages(rigJson?.chatMessages);
+
+  return {
+    model,
+    persona,
+    chatMessages: chatMessages.length > 0 ? chatMessages : undefined,
+  };
 }
 
 export type ImportBundleResult =
-  | { kind: 'single'; model: AvatarModel }
-  | { kind: 'history'; models: AvatarModel[] };
+  | { kind: 'single'; bundle: ImportedModelBundle }
+  | { kind: 'history'; bundles: ImportedModelBundle[] };
 
 /**
  * Import either a single KomaRig ZIP (`*_parts.zip`), a batch history backup ZIP (`komarig_history_*.zip`),
- * or a self-contained JSON model file.
+ * or a self-contained JSON model file (restoring embedded persona & chat history if present).
  */
 export async function importRigFromFile(file: File): Promise<ImportBundleResult> {
   const lowerName = file.name.toLowerCase();
@@ -464,7 +732,7 @@ export async function importRigFromFile(file: File): Promise<ImportBundleResult>
     const text = await file.text();
     return {
       kind: 'single',
-      model: parseSingleModelFromJson(text, baseName),
+      bundle: parseSingleModelFromJson(text, baseName),
     };
   }
 
@@ -489,7 +757,7 @@ export async function importRigFromFile(file: File): Promise<ImportBundleResult>
       throw new Error('历史备份包内没有任何角色记录。');
     }
 
-    const models: AvatarModel[] = [];
+    const bundles: ImportedModelBundle[] = [];
     for (let i = 0; i < manifest.models.length; i++) {
       const item = manifest.models[i];
       if (!item?.folder) continue;
@@ -500,16 +768,16 @@ export async function importRigFromFile(file: File): Promise<ImportBundleResult>
           modelPrefix,
           item.name || `导入角色 ${i + 1}`
         );
-        models.push(parsed);
+        bundles.push(parsed);
       } catch {
         // skip corrupted individual entry while keeping valid ones
       }
     }
 
-    if (models.length === 0) {
+    if (bundles.length === 0) {
       throw new Error('历史备份包中的角色数据无法解析。');
     }
-    return { kind: 'history', models };
+    return { kind: 'history', bundles };
   }
 
   // 2. Single model bundle (`rig.model.json`)
@@ -518,6 +786,6 @@ export async function importRigFromFile(file: File): Promise<ImportBundleResult>
     throw new Error('压缩包内未找到 rig.model.json 或 history.manifest.json，请确认这是 KomaRig 导出的资产包。');
   }
 
-  const model = await parseSingleModelFromZip(zip, singleEntry.prefix, baseName);
-  return { kind: 'single', model };
+  const bundle = await parseSingleModelFromZip(zip, singleEntry.prefix, baseName);
+  return { kind: 'single', bundle };
 }

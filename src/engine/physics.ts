@@ -253,5 +253,53 @@ export function evaluateMotion(motionId: MotionId, t: number): Partial<RigParams
         browY: 0.4 * env,
       };
     }
+    case 'shake': {
+      const sway = Math.sin(t * Math.PI * 5) * env;
+      return {
+        angleX: 16 * sway,
+        angleZ: -4.5 * sway,
+        bodyAngleX: 2.2 * sway,
+        browY: -0.35 * env,
+      };
+    }
+    case 'shy': {
+      const sway = Math.sin(t * Math.PI * 2);
+      return {
+        angleY: -10 * env,
+        angleZ: 10 * sway * env,
+        angleX: -6 * env,
+        bodyAngleZ: 2.6 * sway * env,
+        eyeBallX: -0.42 * env,
+        eyeBallY: -0.35 * env,
+        cheekBlush: 0.55 * env,
+        browY: 0.28 * env,
+      };
+    }
+    case 'laugh': {
+      const giggle = Math.abs(Math.sin(t * Math.PI * 5));
+      return {
+        angleY: 6.5 * giggle * env,
+        angleZ: 5 * Math.sin(t * Math.PI * 2.5) * env,
+        bodyAngleZ: 2.2 * Math.sin(t * Math.PI * 2.5) * env,
+        eyeLOpen: Math.max(0.22, 1 - 0.68 * env),
+        eyeROpen: Math.max(0.22, 1 - 0.68 * env),
+        mouthOpenY: 0.25 + 0.5 * giggle * env,
+        cheekBlush: 0.35 * env,
+        browY: 0.32 * env,
+      };
+    }
+    case 'sigh': {
+      const droop = Math.sin(t * Math.PI * 0.95);
+      return {
+        angleY: -11 * droop,
+        angleZ: -5 * droop,
+        bodyAngleZ: -1.8 * droop,
+        eyeLOpen: Math.max(0.32, 1 - 0.58 * droop),
+        eyeROpen: Math.max(0.32, 1 - 0.58 * droop),
+        eyeBallY: -0.32 * droop,
+        browY: -0.22 * droop,
+        mouthOpenY: 0.28 * Math.sin(t * Math.PI),
+      };
+    }
   }
 }

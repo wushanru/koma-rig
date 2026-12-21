@@ -5,6 +5,7 @@ import type {
   MocapFrame,
   MotionId,
   RigParams,
+  SpeechDriveState,
   ViewerSettings,
 } from '../types/rig';
 import { Live2DWebGLRenderer, type CameraTransform } from '../engine/live2dRenderer';
@@ -15,7 +16,8 @@ import {
   triggerBounceImpulse,
 } from '../engine/physics';
 import { evaluateOrganicIdle } from '../engine/idleChoreographer';
-import { MOTION_PRESETS } from '../engine/presets';
+import { getMotionDurationMs } from '../engine/presets';
+import { getToneMouthProfile } from '../utils/speechChoreographer';
 import {
   StageVideoRecorder,
   type RecordingResult,
@@ -28,6 +30,7 @@ import type { TranslationKey } from '../i18n/translations';
 export interface Live2DStageHandle {
   startRecording: () => RecordingStartInfo;
   stopRecording: () => Promise<RecordingResult | null>;
+  triggerBounce: (strength?: number) => void;
 }
 
 interface Live2DStageProps {
@@ -37,6 +40,8 @@ interface Live2DStageProps {
   activeMotions: Array<{ id: MotionId; startedAt: number; loop?: boolean }>;
   isRecording?: boolean;
   obsMode?: boolean;
+  chatMode?: boolean;
+  speechDriveRef?: React.RefObject<SpeechDriveState>;
   lipSyncEngine?: AudioLipSyncEngine;
   highlightedPartId: string | null;
   resetCameraTrigger: number;
@@ -86,6 +91,8 @@ export const Live2DStage = forwardRef<Live2DStageHandle, Live2DStageProps>(funct
     activeMotions,
     isRecording = false,
     obsMode = false,
+    chatMode = false,
+    speechDriveRef,
     lipSyncEngine,
     highlightedPartId,
     resetCameraTrigger,
@@ -119,6 +126,10 @@ export const Live2DStage = forwardRef<Live2DStageHandle, Live2DStageProps>(funct
   activeMotionsRef.current = activeMotions;
   const isRecordingRef = useRef(isRecording);
   isRecordingRef.current = isRecording;
+  const speechDrivePropRef = useRef(speechDriveRef);
+  speechDrivePropRef.current = speechDriveRef;
+  const chatModeRef = useRef(chatMode);
+  chatModeRef.current = chatMode;
   const lipSyncEngineRef = useRef(lipSyncEngine);
   lipSyncEngineRef.current = lipSyncEngine;
   const onLipSyncLevelRef = useRef(onLipSyncLevel);
@@ -182,6 +193,9 @@ export const Live2DStage = forwardRef<Live2DStageHandle, Live2DStageProps>(funct
         if (!rec) return null;
         return rec.stop();
       },
+      triggerBounce(strength = 1.05) {
+        triggerBounceImpulse(physicsRef.current, strength);
+      },
     }),
     []
   );
@@ -200,12 +214,24 @@ export const Live2DStage = forwardRef<Live2DStageHandle, Live2DStageProps>(funct
 
   const [draggingPin, setDraggingPin] = useState<LandmarkPinKey | null>(null);
 
-  // Reset camera when requested
+  // Reset camera when requested, and shift vertical framing slightly higher in Galgame chat mode
   useEffect(() => {
     if (resetCameraTrigger > 0) {
-      setCamera({ panX: 0, panY: 0.015, zoom: 1.0 });
+      setCamera({ panX: 0, panY: chatModeRef.current ? -0.055 : 0.015, zoom: chatModeRef.current ? 1.08 : 1.0 });
     }
   }, [resetCameraTrigger]);
+
+  const prevChatModeRef = useRef(chatMode);
+  useEffect(() => {
+    if (prevChatModeRef.current !== chatMode) {
+      prevChatModeRef.current = chatMode;
+      setCamera({
+        panX: 0,
+        panY: chatMode ? -0.055 : 0.015,
+        zoom: chatMode ? 1.08 : 1.0,
+      });
+    }
+  }, [chatMode]);
 
   const prevHasBounceRef = useRef(false);
   // Trigger bounce impulse when bounce motion is newly activated
@@ -334,8 +360,7 @@ export const Live2DStage = forwardRef<Live2DStageHandle, Live2DStageProps>(funct
       const motions = activeMotionsRef.current;
       if (motions.length > 0) {
         for (const motion of motions) {
-          const preset = MOTION_PRESETS.find((m) => m.id === motion.id);
-          const dur = preset?.durationMs || 1500;
+          const dur = getMotionDurationMs(motion.id);
           const rawT = Math.max(0, (now - motion.startedAt) / dur);
           if (!motion.loop && rawT >= 1) {
             onMotionComplete(motion.id);
@@ -386,9 +411,11 @@ export const Live2DStage = forwardRef<Live2DStageHandle, Live2DStageProps>(funct
       // 4.5) Real-time Audio / Microphone Lip-Sync (PNGTuber+ mode)
       let sampledLipLevel = 0;
       const lipEngine = lipSyncEngineRef.current;
+      let audioLipActive = false;
       if (lipEngine && lipEngine.isActive()) {
         const lip = lipEngine.sample(dt);
         if (lip.active) {
+          audioLipActive = true;
           sampledLipLevel = lip.level;
           target.mouthOpenY = Math.max(target.mouthOpenY, lip.mouthOpenY);
           if (lip.speakEnergy > 0.015) {
@@ -405,6 +432,49 @@ export const Live2DStage = forwardRef<Live2DStageHandle, Live2DStageProps>(funct
               Math.min(10, target.bodyAngleZ + Math.sin(lip.speakPhase * 0.5) * 1.4 * lip.speakEnergy)
             );
             target.browY = Math.max(-1, Math.min(1, target.browY + lip.speakEnergy * 0.14));
+          }
+        }
+      }
+
+      // 4.6) Choreographed Galgame typewriter lip-sync & directed gaze acting (no TTS required)
+      const speechDrive = speechDrivePropRef.current?.current;
+      if (speechDrive) {
+        if (!audioLipActive && speechDrive.active) {
+          const tSec = now * 0.001;
+          const profile = getToneMouthProfile(speechDrive.tone);
+          const microWave = 0.88 + 0.14 * Math.sin(tSec * 22.0);
+          const drivenMouth = Math.max(
+            0,
+            Math.min(0.98, speechDrive.targetMouth * microWave)
+          );
+          target.mouthOpenY = Math.max(target.mouthOpenY, drivenMouth);
+          if (speechDrive.energy > 0.05) {
+            target.angleY = Math.max(
+              -30,
+              Math.min(30, target.angleY + Math.sin(tSec * 5.8) * 2.4 * profile.headAmp * speechDrive.energy)
+            );
+            target.angleZ = Math.max(
+              -30,
+              Math.min(30, target.angleZ + Math.cos(tSec * 3.4) * 1.6 * profile.headAmp * speechDrive.energy)
+            );
+            target.browY = Math.max(
+              -1,
+              Math.min(1, target.browY + Math.sin(tSec * 4.5) * 0.12 * profile.browAmp * speechDrive.energy)
+            );
+          }
+        }
+
+        // Apply directed eye gaze in Chat mode when user is not actively dragging pointer look
+        if (chatModeRef.current && !pointerTracking && speechDrive.gaze !== 'center') {
+          if (speechDrive.gaze === 'away') {
+            target.eyeBallX = Math.max(-1, Math.min(1, target.eyeBallX + 0.58));
+            target.angleX = Math.max(-30, Math.min(30, target.angleX - 8.5));
+          } else if (speechDrive.gaze === 'down') {
+            target.eyeBallY = Math.max(-1, Math.min(1, target.eyeBallY - 0.52));
+            target.angleY = Math.max(-30, Math.min(30, target.angleY - 7.5));
+          } else if (speechDrive.gaze === 'up') {
+            target.eyeBallY = Math.max(-1, Math.min(1, target.eyeBallY + 0.5));
+            target.angleY = Math.max(-30, Math.min(30, target.angleY + 5.5));
           }
         }
       }

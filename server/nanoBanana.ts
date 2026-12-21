@@ -3,10 +3,12 @@ import type { AvatarLandmarks, PartRole, RigPart } from '../src/types/rig.js';
 
 export const DEFAULT_GOOGLE_IMAGE_MODEL = 'gemini-nano-banana-3';
 export const DEFAULT_GOOGLE_VISION_MODEL = 'gemini-3.8-flash';
+export const DEFAULT_GOOGLE_CHAT_MODEL = 'gemini-3.8-flash';
 export const DEFAULT_RELAY_BASE_URL = 'https://vibeshell.ai/v1';
 export const DEFAULT_RELAY_IMAGE_MODEL = 'google/gemini-nano-banana-3';
 export const DEFAULT_RELAY_LAYER_MODEL = 'google/nano-banana-3-layer-decomposition';
 export const DEFAULT_RELAY_VISION_MODEL = 'deepseek/deepseek-v4.1-flash-1017';
+export const DEFAULT_RELAY_CHAT_MODEL = 'deepseek/deepseek-v4.1-flash-1017';
 
 export type ApiProviderMode = 'relay' | 'google';
 
@@ -17,6 +19,7 @@ export interface ProviderConfig {
   imageModel?: string;
   layerModel?: string;
   visionModel?: string;
+  chatModel?: string;
 }
 
 export interface GenerateCharacterRequest {
@@ -62,16 +65,19 @@ export function resolveEffectiveModels(cfg: ProviderConfig): {
   imageModel: string;
   layerModel: string | null;
   visionModel: string;
+  chatModel: string;
   baseUrl: string;
   protocol: 'gemini' | 'relay';
 } {
   if (cfg.provider === 'google') {
+    const visionModel = cfg.visionModel?.trim() || DEFAULT_GOOGLE_VISION_MODEL;
     return {
       protocol: 'gemini',
       baseUrl: 'https://generativelanguage.googleapis.com',
       imageModel: cfg.imageModel?.trim() || DEFAULT_GOOGLE_IMAGE_MODEL,
       layerModel: cfg.layerModel?.trim() || null,
-      visionModel: cfg.visionModel?.trim() || DEFAULT_GOOGLE_VISION_MODEL,
+      visionModel,
+      chatModel: cfg.chatModel?.trim() || visionModel || DEFAULT_GOOGLE_CHAT_MODEL,
     };
   }
   const baseUrl = (cfg.baseUrl?.trim() || DEFAULT_RELAY_BASE_URL).replace(/\/+$/, '');
@@ -79,17 +85,19 @@ export function resolveEffectiveModels(cfg: ProviderConfig): {
   const autoLayerModel =
     explicitLayer ||
     (baseUrl.includes('vibeshell.ai') ? DEFAULT_RELAY_LAYER_MODEL : null);
+  const visionModel = cfg.visionModel?.trim() || DEFAULT_RELAY_VISION_MODEL;
 
   return {
     protocol: 'relay',
     baseUrl,
     imageModel: cfg.imageModel?.trim() || DEFAULT_RELAY_IMAGE_MODEL,
     layerModel: autoLayerModel,
-    visionModel: cfg.visionModel?.trim() || DEFAULT_RELAY_VISION_MODEL,
+    visionModel,
+    chatModel: cfg.chatModel?.trim() || visionModel || DEFAULT_RELAY_CHAT_MODEL,
   };
 }
 
-function createGeminiClient(cfg: ProviderConfig): GoogleGenAI {
+export function createGeminiClient(cfg: ProviderConfig): GoogleGenAI {
   return new GoogleGenAI({
     apiKey: cfg.apiKey,
     httpOptions: {
@@ -98,7 +106,7 @@ function createGeminiClient(cfg: ProviderConfig): GoogleGenAI {
   });
 }
 
-function stripDataUrl(input: string): { data: string; mimeType: string } {
+export function stripDataUrl(input: string): { data: string; mimeType: string } {
   const match = input.match(/^data:([^;]+);base64,(.+)$/);
   if (match) {
     return { mimeType: match[1], data: match[2] };
@@ -106,11 +114,11 @@ function stripDataUrl(input: string): { data: string; mimeType: string } {
   return { mimeType: 'image/png', data: input };
 }
 
-function toDataUrl(base64: string, mimeType = 'image/png'): string {
+export function toDataUrl(base64: string, mimeType = 'image/png'): string {
   return `data:${mimeType};base64,${base64}`;
 }
 
-function normalizeRelayEndpoint(baseUrl: string, suffix: string): string {
+export function normalizeRelayEndpoint(baseUrl: string, suffix: string): string {
   let clean = baseUrl.trim().replace(/\/+$/, '');
   if (!clean) clean = DEFAULT_RELAY_BASE_URL;
   // Strip any accidental endpoint path if user pasted a full URL
@@ -121,7 +129,7 @@ function normalizeRelayEndpoint(baseUrl: string, suffix: string): string {
   return `${clean}${suffix}`;
 }
 
-function buildRelayHeaders(cfg: ProviderConfig, baseUrl: string, json = true): Record<string, string> {
+export function buildRelayHeaders(cfg: ProviderConfig, baseUrl: string, json = true): Record<string, string> {
   const headers: Record<string, string> = {
     Authorization: `Bearer ${cfg.apiKey}`,
   };

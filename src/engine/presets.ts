@@ -134,6 +134,22 @@ export const MOTION_PRESETS: MotionPreset[] = [
   { id: 'bounce', label: '跳跃', sublabel: 'Bounce', durationMs: 1100 },
 ];
 
+export const MOTION_DURATIONS: Record<MotionId, number> = {
+  nod: 1350,
+  tilt: 1800,
+  talk: 2600,
+  breeze: 2800,
+  bounce: 1100,
+  shake: 1250,
+  shy: 1850,
+  laugh: 1450,
+  sigh: 1950,
+};
+
+export function getMotionDurationMs(id: MotionId): number {
+  return MOTION_DURATIONS[id] || 1500;
+}
+
 export const DEFAULT_LANDMARKS: AvatarLandmarks = {
   headPivot: { x: 0.5, y: 0.54 },
   headCenter: { x: 0.5, y: 0.37 },

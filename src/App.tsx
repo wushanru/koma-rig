@@ -29,15 +29,24 @@ import {
   Copy,
   ChevronDown,
   FileSpreadsheet,
+  MessageSquareHeart,
+  Wrench,
 } from 'lucide-react';
 import type {
+  AppMode,
   AvatarLandmarks,
   AvatarModel,
+  CharacterPersona,
+  ChatMessage,
   ExpressionId,
+  GazeTarget,
   HistoryRecordMeta,
   MotionId,
+  PerformanceBeat,
   RigParams,
   RigPart,
+  SpeechDriveState,
+  SpeechTone,
   StageBackground,
   UploadDraftRecord,
   ViewerSettings,
@@ -52,16 +61,22 @@ import {
   getBuiltinPresetById,
   isBuiltinPresetId,
 } from './engine/defaultPreset';
+import { getDefaultPersonaForModel } from './engine/defaultPersonas';
 import { Live2DStage, type Live2DStageHandle } from './components/Live2DStage';
 import { PartsLayerRail } from './components/PartsLayerRail';
 import { ParamSidebar } from './components/ParamSidebar';
+import { PersonaEditorPanel } from './components/PersonaEditorPanel';
+import { GalgameChatOverlay } from './components/GalgameChatOverlay';
 import { CreatorModal } from './components/CreatorModal';
 import { ApiSettingsModal } from './components/ApiSettingsModal';
 import { HistoryDrawer } from './components/HistoryDrawer';
 import {
   type ApiProviderMode,
   checkApiHealth,
+  generatePersonaApi,
+  getStoredApiConfig,
   regeneratePartApi,
+  streamCharacterChatApi,
 } from './services/api';
 import { useI18n } from './i18n/I18nContext';
 import { LOCALE_OPTIONS } from './i18n/translations';
@@ -70,6 +85,8 @@ import {
   exportHistoryBackupZip,
   importRigFromFile,
 } from './utils/rigArchive';
+import { parseChatStreamDirectives } from './utils/chatDirectiveParser';
+import { analyzeSpeechChar, getToneMouthProfile } from './utils/speechChoreographer';
 import { exportRigPsd } from './utils/psdExport';
 import { AudioLipSyncEngine, type LipSyncSource } from './utils/audioLipSync';
 import { triggerVideoDownload } from './utils/stageRecorder';
@@ -85,15 +102,21 @@ import {
 } from './utils/partRegistration';
 import {
   clearAllHistory,
+  clearChatSession,
   deleteHistoryModel,
+  deletePersona,
   deleteUploadDraft,
   getActiveModelId,
   listHistoryMeta,
   listUploadDrafts,
   loadAllHistoryModels,
+  loadChatSession,
   loadHistoryModel,
+  loadPersona,
   renameHistoryModel,
+  saveChatSession,
   saveHistoryModel,
+  savePersona,
   saveUploadDraft,
   setActiveModelId,
 } from './services/historyStorage';
@@ -146,18 +169,18 @@ export default function App() {
     getPartDisplayName,
     getPresetDisplayName,
   } = useI18n();
-  const [langMenuOpen, setLangMenuOpen] = useState(false);
-  const langMenuRef = useRef<HTMLDivElement>(null);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!langMenuOpen) return;
+    if (!moreMenuOpen) return;
     const onPointerDown = (e: PointerEvent) => {
-      if (langMenuRef.current && !langMenuRef.current.contains(e.target as Node)) {
-        setLangMenuOpen(false);
+      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
+        setMoreMenuOpen(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setLangMenuOpen(false);
+      if (e.key === 'Escape') setMoreMenuOpen(false);
     };
     window.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('keydown', onKeyDown);
@@ -165,14 +188,10 @@ export default function App() {
       window.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [langMenuOpen]);
+  }, [moreMenuOpen]);
 
   const [initialUrlOpts] = useState(() => parseInitialUrlOptions());
   const [obsMode, setObsMode] = useState<boolean>(initialUrlOpts.obsMode);
-  const [obsMenuOpen, setObsMenuOpen] = useState(false);
-  const obsMenuRef = useRef<HTMLDivElement>(null);
-  const [exportMenuOpen, setExportMenuOpen] = useState(false);
-  const exportMenuRef = useRef<HTMLDivElement>(null);
   const [isExportingPsd, setIsExportingPsd] = useState(false);
 
   const lipSyncEngineRef = useRef<AudioLipSyncEngine | null>(null);
@@ -227,14 +246,67 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [mobileSheet, setMobileSheet] = useState<'none' | 'parts' | 'params' | 'stage'>('none');
+  const [appMode, setAppMode] = useState<AppMode>('studio');
+  const [rightRailTab, setRightRailTab] = useState<'params' | 'persona'>('params');
+  const [persona, setPersona] = useState<CharacterPersona>(() =>
+    getDefaultPersonaForModel(
+      (initialUrlOpts.presetParam && resolvePresetByQueryParam(initialUrlOpts.presetParam)) ||
+        DEFAULT_PRESET_MODEL,
+      locale
+    )
+  );
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [isChatStreaming, setIsChatStreaming] = useState(false);
+  const [isChatTyping, setIsChatTyping] = useState(false);
+  const [typedDisplayText, setTypedDisplayText] = useState<string | null>(null);
+  const [activeChatMotion, setActiveChatMotion] = useState<MotionId | null>(null);
+  const [chatError, setChatError] = useState<string | null>(null);
+  const [isGeneratingPersona, setIsGeneratingPersona] = useState(false);
+  const [personaSaved, setPersonaSaved] = useState(false);
+  const [chatPersonaDrawerOpen, setChatPersonaDrawerOpen] = useState(false);
+  const personaSaveTimerRef = useRef<number | null>(null);
+  const chatAbortRef = useRef<AbortController | null>(null);
+  const speechDriveRef = useRef<SpeechDriveState>({
+    active: false,
+    targetMouth: 0,
+    tone: 'normal',
+    gaze: 'center',
+    energy: 0,
+  });
+  const typewriterRef = useRef<{
+    token: number;
+    timerId: number | null;
+    cursor: number;
+    targetText: string;
+    beats: PerformanceBeat[];
+    firedBeats: Set<number>;
+    streamDone: boolean;
+    actionDepth: number;
+    inAsterisk: boolean;
+    mouthCloseTimer: number | null;
+  }>({
+    token: 0,
+    timerId: null,
+    cursor: 0,
+    targetText: '',
+    beats: [],
+    firedBeats: new Set(),
+    streamDone: true,
+    actionDepth: 0,
+    inAsterisk: false,
+    mouthCloseTimer: null,
+  });
+  const motionBadgeTimerRef = useRef<number | null>(null);
   const [historyRecords, setHistoryRecords] = useState<HistoryRecordMeta[]>([]);
   const [uploadDrafts, setUploadDrafts] = useState<UploadDraftRecord[]>([]);
   const [selectedDraftForCreator, setSelectedDraftForCreator] = useState<UploadDraftRecord | null>(null);
   const [loadingRecordId, setLoadingRecordId] = useState<string | null>(null);
   const [exportingRecordId, setExportingRecordId] = useState<string | null>(null);
   const [hasServerKey, setHasServerKey] = useState(false);
-  const [hasApiKey, setHasApiKey] = useState(false);
-  const [activeProvider, setActiveProvider] = useState<ApiProviderMode>('relay');
+  const [hasApiKey, setHasApiKey] = useState(() => Boolean(getStoredApiConfig().apiKey.trim()));
+  const [activeProvider, setActiveProvider] = useState<ApiProviderMode>(
+    () => getStoredApiConfig().provider
+  );
   const [isExporting, setIsExporting] = useState(false);
   const [isExportingAll, setIsExportingAll] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
@@ -319,13 +391,17 @@ export default function App() {
   );
 
   const refreshHealth = useCallback(async () => {
+    const localCfg = getStoredApiConfig();
+    const hasLocalKey = Boolean(localCfg.apiKey.trim());
+    setActiveProvider(localCfg.provider);
+    setHasApiKey(hasLocalKey);
     try {
       const h = await checkApiHealth();
       setHasServerKey(h.hasServerKey);
-      setHasApiKey(h.hasKey);
+      setHasApiKey(Boolean(h.hasKey || hasLocalKey));
       if (h.provider) setActiveProvider(h.provider);
     } catch {
-      // ignore offline health check
+      // Keep locally saved API key status if backend health endpoint is temporarily unreachable
     }
   }, []);
 
@@ -510,11 +586,12 @@ export default function App() {
   }, [applyExpressionPreset]);
 
   // Random Dock Expression × Motion Auto-Rotator:
-  // Only runs during idle browsing when `settings.autoIdle` is ON and NOT recording
-  // (during recording, the user has 100% manual control over expressions, multi-select motions, and gaze).
+  // Only runs during idle browsing in Studio mode when `settings.autoIdle` is ON and NOT recording
   useEffect(() => {
     const canAutoPlay =
+      appMode === 'studio' &&
       !isRecording &&
+      !isChatStreaming &&
       settings.autoIdle &&
       !settings.editLandmarks &&
       !creatorOpen &&
@@ -591,7 +668,9 @@ export default function App() {
       }
     };
   }, [
+    appMode,
     isRecording,
+    isChatStreaming,
     settings.autoIdle,
     settings.editLandmarks,
     creatorOpen,
@@ -600,6 +679,532 @@ export default function App() {
     activeMotions.length,
     applyExpressionPreset,
   ]);
+
+  const stopTypewriter = useCallback((resetDrive = true) => {
+    const tw = typewriterRef.current;
+    tw.token += 1;
+    if (tw.timerId !== null) {
+      window.clearTimeout(tw.timerId);
+      tw.timerId = null;
+    }
+    if (tw.mouthCloseTimer !== null) {
+      window.clearTimeout(tw.mouthCloseTimer);
+      tw.mouthCloseTimer = null;
+    }
+    tw.streamDone = true;
+    setIsChatTyping(false);
+    if (resetDrive) {
+      speechDriveRef.current.active = false;
+      speechDriveRef.current.targetMouth = 0;
+      speechDriveRef.current.energy = 0;
+    }
+  }, []);
+
+  const triggerPerformanceBeat = useCallback(
+    (beat: PerformanceBeat) => {
+      if (beat.expression) {
+        applyExpressionPreset(beat.expression, false);
+      }
+      if (beat.tone) {
+        speechDriveRef.current.tone = beat.tone;
+      }
+      if (beat.gaze) {
+        speechDriveRef.current.gaze = beat.gaze;
+      }
+      if (beat.motion) {
+        setActiveChatMotion(beat.motion);
+        if (motionBadgeTimerRef.current) window.clearTimeout(motionBadgeTimerRef.current);
+        motionBadgeTimerRef.current = window.setTimeout(() => {
+          setActiveChatMotion((curr) => (curr === beat.motion ? null : curr));
+        }, 1800);
+        setActiveMotions((curr) => [
+          ...curr.filter((m) => m.loop),
+          { id: beat.motion!, startedAt: performance.now(), loop: false },
+        ]);
+        if (beat.motion === 'bounce') {
+          stageRef.current?.triggerBounce(1.1);
+        }
+      }
+    },
+    [applyExpressionPreset]
+  );
+
+  const scheduleTypewriterTick = useCallback(
+    (token: number) => {
+      const tw = typewriterRef.current;
+      if (tw.token !== token || tw.timerId !== null) return;
+
+      const step = () => {
+        tw.timerId = null;
+        if (tw.token !== token) return;
+
+        // Fire any choreography beats anchored at or before current cursor
+        for (let i = 0; i < tw.beats.length; i++) {
+          if (tw.firedBeats.has(i)) continue;
+          const b = tw.beats[i];
+          if (b.charIndex <= tw.cursor) {
+            tw.firedBeats.add(i);
+            triggerPerformanceBeat(b);
+          }
+        }
+
+        if (tw.cursor < tw.targetText.length) {
+          const ch = tw.targetText[tw.cursor];
+          const analysis = analyzeSpeechChar(ch, tw.actionDepth, tw.inAsterisk);
+          tw.actionDepth = analysis.nextActionDepth;
+          tw.inAsterisk = analysis.nextInAsterisk;
+          tw.cursor += 1;
+
+          setTypedDisplayText(tw.targetText.slice(0, tw.cursor));
+
+          const profile = getToneMouthProfile(speechDriveRef.current.tone);
+          if (analysis.isSilent) {
+            speechDriveRef.current.targetMouth = analysis.openness * profile.mouthScale;
+            speechDriveRef.current.energy = analysis.isPause ? 0.08 : 0.0;
+          } else {
+            speechDriveRef.current.active = true;
+            speechDriveRef.current.targetMouth = Math.min(
+              0.96,
+              analysis.openness * profile.mouthScale
+            );
+            speechDriveRef.current.energy = Math.min(1, 0.55 + analysis.openness * 0.45);
+          }
+
+          // Gently close mouth right after last spoken char if waiting for next chunk
+          if (tw.mouthCloseTimer !== null) {
+            window.clearTimeout(tw.mouthCloseTimer);
+            tw.mouthCloseTimer = null;
+          }
+
+          const backlog = tw.targetText.length - tw.cursor;
+          const catchupFactor = backlog > 40 ? 0.45 : backlog > 18 ? 0.72 : 1.0;
+          const delay = Math.max(
+            14,
+            Math.round((profile.charIntervalMs + analysis.pauseMs) * catchupFactor)
+          );
+          tw.timerId = window.setTimeout(step, delay);
+          return;
+        }
+
+        // Cursor reached current end of text
+        speechDriveRef.current.targetMouth = 0;
+        speechDriveRef.current.energy = 0;
+        if (tw.streamDone) {
+          // Fire any trailing beats whose charIndex equals end of text
+          for (let i = 0; i < tw.beats.length; i++) {
+            if (!tw.firedBeats.has(i)) {
+              tw.firedBeats.add(i);
+              triggerPerformanceBeat(tw.beats[i]);
+            }
+          }
+          speechDriveRef.current.active = false;
+          setIsChatTyping(false);
+          setTypedDisplayText(null);
+        } else {
+          // Waiting for next SSE delta chunk — close mouth briefly without ending typing
+          tw.mouthCloseTimer = window.setTimeout(() => {
+            if (tw.token === token) {
+              speechDriveRef.current.targetMouth = 0;
+              speechDriveRef.current.energy = 0;
+            }
+          }, 120);
+        }
+      };
+
+      tw.timerId = window.setTimeout(step, 0);
+    },
+    [triggerPerformanceBeat]
+  );
+
+  const startTypewriterPlayback = useCallback(
+    (initialText: string, initialBeats: PerformanceBeat[], streamDone: boolean) => {
+      stopTypewriter(false);
+      const tw = typewriterRef.current;
+      tw.cursor = 0;
+      tw.targetText = initialText;
+      tw.beats = initialBeats;
+      tw.firedBeats = new Set();
+      tw.streamDone = streamDone;
+      tw.actionDepth = 0;
+      tw.inAsterisk = false;
+      speechDriveRef.current = {
+        active: true,
+        targetMouth: 0,
+        tone: initialBeats[0]?.tone || 'normal',
+        gaze: initialBeats[0]?.gaze || 'center',
+        energy: 0,
+      };
+      setIsChatTyping(true);
+      setTypedDisplayText('');
+      scheduleTypewriterTick(tw.token);
+    },
+    [scheduleTypewriterTick, stopTypewriter]
+  );
+
+  const handleSkipTypewriter = useCallback(() => {
+    const tw = typewriterRef.current;
+    if (!isChatTyping) return;
+    // Apply final known expression & gaze cleanly
+    let finalBeat: Partial<PerformanceBeat> = {};
+    for (const b of tw.beats) {
+      if (b.expression) finalBeat.expression = b.expression;
+      if (b.tone) finalBeat.tone = b.tone;
+      if (b.gaze) finalBeat.gaze = b.gaze;
+    }
+    if (finalBeat.expression) applyExpressionPreset(finalBeat.expression, false);
+    if (finalBeat.gaze) speechDriveRef.current.gaze = finalBeat.gaze;
+    if (finalBeat.tone) speechDriveRef.current.tone = finalBeat.tone;
+    tw.firedBeats = new Set(tw.beats.map((_, idx) => idx));
+    tw.cursor = tw.targetText.length;
+    speechDriveRef.current.targetMouth = 0;
+    speechDriveRef.current.energy = 0;
+    if (tw.streamDone) {
+      stopTypewriter(true);
+      setTypedDisplayText(null);
+    } else {
+      setTypedDisplayText(tw.targetText);
+    }
+  }, [applyExpressionPreset, isChatTyping, stopTypewriter]);
+
+  // Load persisted persona & chat memory whenever the active model changes
+  useEffect(() => {
+    let cancelled = false;
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = null;
+    stopTypewriter(true);
+    speechDriveRef.current.gaze = 'center';
+    setIsChatStreaming(false);
+    setTypedDisplayText(null);
+    setActiveChatMotion(null);
+    setChatError(null);
+    setPersonaSaved(false);
+
+    (async () => {
+      const [storedPersona, storedChat] = await Promise.all([
+        loadPersona(model.id),
+        loadChatSession(model.id),
+      ]);
+      if (cancelled) return;
+      setPersona(storedPersona || getDefaultPersonaForModel(model, locale));
+      setChatMessages(storedChat?.messages || []);
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [model.id, stopTypewriter]);
+
+  // Cleanup persona save timer and streaming controllers on unmount
+  useEffect(() => {
+    return () => {
+      if (personaSaveTimerRef.current) window.clearTimeout(personaSaveTimerRef.current);
+      if (motionBadgeTimerRef.current) window.clearTimeout(motionBadgeTimerRef.current);
+      stopTypewriter(true);
+      chatAbortRef.current?.abort();
+    };
+  }, [stopTypewriter]);
+
+  const handlePersonaChange = useCallback((next: CharacterPersona) => {
+    setPersona(next);
+    setPersonaSaved(false);
+    if (personaSaveTimerRef.current) {
+      window.clearTimeout(personaSaveTimerRef.current);
+    }
+    personaSaveTimerRef.current = window.setTimeout(async () => {
+      try {
+        await savePersona(next);
+        setPersonaSaved(true);
+        window.setTimeout(() => setPersonaSaved(false), 1800);
+      } catch {
+        // ignore storage errors
+      }
+    }, 350);
+  }, []);
+
+  const handleResetPersona = useCallback(async () => {
+    const fresh = getDefaultPersonaForModel(model, locale);
+    setPersona(fresh);
+    try {
+      await deletePersona(model.id);
+    } catch {
+      // ignore
+    }
+    showToast(t('persona.toastReset'));
+  }, [locale, model, showToast, t]);
+
+  const handleGeneratePersonaFromImage = useCallback(async () => {
+    if (isGeneratingPersona) return;
+    setIsGeneratingPersona(true);
+    try {
+      const res = await generatePersonaApi({
+        imageUrl: model.sourceImageUrl,
+        modelName: getPresetDisplayName(model.id, model.name, true),
+        locale,
+      });
+      const next: CharacterPersona = {
+        modelId: model.id,
+        ...res.persona,
+        updatedAt: Date.now(),
+      };
+      setPersona(next);
+      await savePersona(next);
+      setPersonaSaved(true);
+      window.setTimeout(() => setPersonaSaved(false), 1800);
+      if (next.greetingExpression) {
+        applyExpressionPreset(next.greetingExpression, false);
+      }
+      showToast(t('persona.toastGenerated', { name: next.displayName }));
+    } catch (err: any) {
+      showToast(t('persona.toastGenFailed', { error: err?.message || 'Error' }));
+    } finally {
+      setIsGeneratingPersona(false);
+    }
+  }, [
+    applyExpressionPreset,
+    getPresetDisplayName,
+    isGeneratingPersona,
+    locale,
+    model.id,
+    model.name,
+    model.sourceImageUrl,
+    showToast,
+    t,
+  ]);
+
+  const handleEnterChatMode = useCallback(() => {
+    setMobileSheet('none');
+    setSettings((s) => ({ ...s, editLandmarks: false, showMesh: false }));
+    setAppMode('chat');
+    if (chatMessages.length === 0) {
+      applyExpressionPreset(persona.greetingExpression || 'normal', false);
+    }
+  }, [applyExpressionPreset, chatMessages.length, persona.greetingExpression]);
+
+  const handleSwitchMode = useCallback(
+    (nextMode: AppMode) => {
+      if (nextMode === appMode) return;
+      if (nextMode === 'chat') {
+        handleEnterChatMode();
+      } else {
+        setChatPersonaDrawerOpen(false);
+        setAppMode('studio');
+      }
+    },
+    [appMode, handleEnterChatMode]
+  );
+
+  const runChatCompletion = useCallback(
+    async (baseHistory: ChatMessage[]) => {
+      chatAbortRef.current?.abort();
+      const abortController = new AbortController();
+      chatAbortRef.current = abortController;
+
+      const assistantId = `msg-a-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const placeholder: ChatMessage = {
+        id: assistantId,
+        role: 'assistant',
+        content: '',
+        timestamp: Date.now(),
+      };
+      const workingHistory = [...baseHistory, placeholder];
+      setChatMessages(workingHistory);
+      setIsChatStreaming(true);
+      setChatError(null);
+      startTypewriterPlayback('', [], false);
+      const runToken = typewriterRef.current.token;
+
+      let rawAccum = '';
+      let finalDisplay = '';
+      let finalExpr: ExpressionId | undefined;
+      let finalMotion: MotionId | undefined;
+      let finalTone: SpeechTone | undefined;
+      let finalGaze: GazeTarget | undefined;
+      let finalBeats: PerformanceBeat[] = [];
+
+      try {
+        await streamCharacterChatApi(
+          {
+            persona,
+            messages: baseHistory.map((m) => ({ role: m.role, content: m.content })),
+            locale,
+          },
+          (delta) => {
+            rawAccum += delta;
+            const parsed = parseChatStreamDirectives(rawAccum);
+            finalDisplay = parsed.displayText;
+            finalExpr = parsed.expression || finalExpr;
+            finalMotion = parsed.motion || finalMotion;
+            finalTone = parsed.tone || finalTone;
+            finalGaze = parsed.gaze || finalGaze;
+            finalBeats = parsed.beats;
+
+            const tw = typewriterRef.current;
+            if (tw.token === runToken) {
+              tw.targetText = parsed.displayText;
+              tw.beats = parsed.beats;
+              scheduleTypewriterTick(runToken);
+            }
+
+            setChatMessages((curr) =>
+              curr.map((m) =>
+                m.id === assistantId
+                  ? {
+                      ...m,
+                      content: parsed.displayText,
+                      expression: finalExpr || m.expression,
+                      motion: finalMotion || m.motion,
+                      tone: finalTone || m.tone,
+                      gaze: finalGaze || m.gaze,
+                      beats: parsed.beats.length > 0 ? parsed.beats : m.beats,
+                    }
+                  : m
+              )
+            );
+          },
+          abortController.signal
+        );
+
+        const finalizedMessages = [
+          ...baseHistory,
+          {
+            ...placeholder,
+            content: finalDisplay,
+            expression: finalExpr,
+            motion: finalMotion,
+            tone: finalTone,
+            gaze: finalGaze,
+            beats: finalBeats.length > 0 ? finalBeats : undefined,
+          },
+        ].filter((m) => m.content.trim().length > 0);
+        setChatMessages(finalizedMessages);
+        await saveChatSession(model.id, finalizedMessages);
+
+        // Let typewriter finish playing remaining buffered characters naturally
+        const tw = typewriterRef.current;
+        if (tw.token === runToken) {
+          tw.streamDone = true;
+          tw.targetText = finalDisplay;
+          tw.beats = finalBeats;
+          scheduleTypewriterTick(runToken);
+        }
+      } catch (err: any) {
+        if (abortController.signal.aborted) {
+          const kept = [
+            ...baseHistory,
+            ...(finalDisplay.trim()
+              ? [
+                  {
+                    ...placeholder,
+                    content: finalDisplay,
+                    expression: finalExpr,
+                    motion: finalMotion,
+                    tone: finalTone,
+                    gaze: finalGaze,
+                    beats: finalBeats.length > 0 ? finalBeats : undefined,
+                  },
+                ]
+              : []),
+          ];
+          setChatMessages(kept);
+          await saveChatSession(model.id, kept);
+          stopTypewriter(true);
+          setTypedDisplayText(null);
+        } else {
+          setChatError(err?.message || '对话生成失败');
+          setChatMessages(baseHistory);
+          await saveChatSession(model.id, baseHistory);
+          stopTypewriter(true);
+          setTypedDisplayText(null);
+        }
+      } finally {
+        if (chatAbortRef.current === abortController) {
+          chatAbortRef.current = null;
+        }
+        setIsChatStreaming(false);
+      }
+    },
+    [locale, model.id, persona, scheduleTypewriterTick, startTypewriterPlayback, stopTypewriter]
+  );
+
+  const handleReplayLastChat = useCallback(() => {
+    if (isChatStreaming || chatMessages.length === 0) return;
+    let latestAssistant: ChatMessage | null = null;
+    for (let i = chatMessages.length - 1; i >= 0; i--) {
+      if (chatMessages[i].role === 'assistant') {
+        latestAssistant = chatMessages[i];
+        break;
+      }
+    }
+    if (!latestAssistant || !latestAssistant.content.trim()) return;
+    const replayBeats: PerformanceBeat[] =
+      latestAssistant.beats && latestAssistant.beats.length > 0
+        ? latestAssistant.beats
+        : latestAssistant.expression || latestAssistant.motion || latestAssistant.tone || latestAssistant.gaze
+        ? [
+            {
+              charIndex: 0,
+              expression: latestAssistant.expression,
+              motion: latestAssistant.motion,
+              tone: latestAssistant.tone,
+              gaze: latestAssistant.gaze,
+            },
+          ]
+        : [];
+    startTypewriterPlayback(latestAssistant.content, replayBeats, true);
+  }, [chatMessages, isChatStreaming, startTypewriterPlayback]);
+
+  const handleSendChatMessage = useCallback(
+    async (text: string, opts?: { triggerBounce?: boolean }) => {
+      const trimmed = text.trim();
+      if (!trimmed || isChatStreaming) return;
+      if (opts?.triggerBounce) {
+        stageRef.current?.triggerBounce(1.1);
+      }
+      const userMsg: ChatMessage = {
+        id: `msg-u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        role: 'user',
+        content: trimmed,
+        timestamp: Date.now(),
+      };
+      const nextHistory = [...chatMessages, userMsg];
+      setChatMessages(nextHistory);
+      await saveChatSession(model.id, nextHistory).catch(() => {});
+      await runChatCompletion(nextHistory);
+    },
+    [chatMessages, isChatStreaming, model.id, runChatCompletion]
+  );
+
+  const handleStopChatStreaming = useCallback(() => {
+    chatAbortRef.current?.abort();
+  }, []);
+
+  const handleRegenerateLastChat = useCallback(async () => {
+    if (isChatStreaming || chatMessages.length === 0) return;
+    let lastUserIdx = -1;
+    for (let i = chatMessages.length - 1; i >= 0; i--) {
+      if (chatMessages[i].role === 'user') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    if (lastUserIdx < 0) return;
+    const base = chatMessages.slice(0, lastUserIdx + 1);
+    setChatMessages(base);
+    await runChatCompletion(base);
+  }, [chatMessages, isChatStreaming, runChatCompletion]);
+
+  const handleClearChat = useCallback(async () => {
+    chatAbortRef.current?.abort();
+    stopTypewriter(true);
+    speechDriveRef.current.gaze = 'center';
+    setTypedDisplayText(null);
+    setActiveChatMotion(null);
+    setChatMessages([]);
+    setChatError(null);
+    await clearChatSession(model.id).catch(() => {});
+    applyExpressionPreset(persona.greetingExpression || 'normal', false);
+    showToast(t('chat.toastCleared'));
+  }, [applyExpressionPreset, model.id, persona.greetingExpression, showToast, stopTypewriter, t]);
 
   const handleTogglePartVisible = useCallback(
     (partId: string) => {
@@ -752,16 +1357,22 @@ export default function App() {
     if (isExporting) return;
     setIsExporting(true);
     try {
-      await exportRigBundleZip(model);
+      await exportRigBundleZip(model, {
+        persona,
+        chatMessages,
+      });
+      const displayName = getPresetDisplayName(model.id, model.name);
       showToast(
-        t('toast.exportSuccess', { name: getPresetDisplayName(model.id, model.name) })
+        chatMessages.length > 0
+          ? t('toast.exportMemorySuccess', { name: displayName, count: chatMessages.length })
+          : t('toast.exportSuccess', { name: displayName })
       );
     } catch {
       showToast(t('toast.exportFailed'));
     } finally {
       setIsExporting(false);
     }
-  }, [getPresetDisplayName, isExporting, model, showToast, t]);
+  }, [chatMessages, getPresetDisplayName, isExporting, model, persona, showToast, t]);
 
   // Sync true alpha transparency class on <html> for OBS Browser Source
   useEffect(() => {
@@ -791,35 +1402,9 @@ export default function App() {
     };
   }, []);
 
-  // Close Export / OBS dropdowns on outside pointerdown or ESC
-  useEffect(() => {
-    if (!exportMenuOpen && !obsMenuOpen) return;
-    const onPointerDown = (e: PointerEvent) => {
-      const target = e.target as Node;
-      if (exportMenuOpen && exportMenuRef.current && !exportMenuRef.current.contains(target)) {
-        setExportMenuOpen(false);
-      }
-      if (obsMenuOpen && obsMenuRef.current && !obsMenuRef.current.contains(target)) {
-        setObsMenuOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setExportMenuOpen(false);
-        setObsMenuOpen(false);
-      }
-    };
-    window.addEventListener('pointerdown', onPointerDown);
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      window.removeEventListener('pointerdown', onPointerDown);
-      window.removeEventListener('keydown', onKeyDown);
-    };
-  }, [exportMenuOpen, obsMenuOpen]);
-
   const handleExportPsd = useCallback(async () => {
     if (isExportingPsd) return;
-    setExportMenuOpen(false);
+    setMoreMenuOpen(false);
     setIsExportingPsd(true);
     try {
       const displayName = getPresetDisplayName(model.id, model.name);
@@ -903,7 +1488,7 @@ export default function App() {
   const handleCopyObsUrl = useCallback(
     async (bg: 'transparent' | 'chroma') => {
       const url = buildObsUrl(bg);
-      setObsMenuOpen(false);
+      setMoreMenuOpen(false);
       try {
         await navigator.clipboard.writeText(url);
       } catch {
@@ -922,7 +1507,7 @@ export default function App() {
   );
 
   const handleEnterObsMode = useCallback(() => {
-    setObsMenuOpen(false);
+    setMoreMenuOpen(false);
     setMobileSheet('none');
     setObsMode(true);
     setSettings((s) => ({
@@ -942,7 +1527,14 @@ export default function App() {
           showToast(t('toast.historyNotFound'));
           return;
         }
-        await exportRigBundleZip(target);
+        const [savedPersona, savedChat] =
+          id === model.id
+            ? [persona, { modelId: model.id, messages: chatMessages, updatedAt: Date.now() }]
+            : await Promise.all([loadPersona(id), loadChatSession(id)]);
+        await exportRigBundleZip(target, {
+          persona: savedPersona || getDefaultPersonaForModel(target, locale),
+          chatMessages: savedChat?.messages || [],
+        });
         showToast(t('toast.exportHistorySuccess', { name: target.name }));
       } catch {
         showToast(t('toast.exportHistoryFailed'));
@@ -950,7 +1542,7 @@ export default function App() {
         setExportingRecordId(null);
       }
     },
-    [exportingRecordId, model, showToast, t]
+    [chatMessages, exportingRecordId, locale, model, persona, showToast, t]
   );
 
   const handleExportAllHistory = useCallback(async () => {
@@ -962,14 +1554,29 @@ export default function App() {
         showToast(t('toast.noHistoryToExport'));
         return;
       }
-      await exportHistoryBackupZip(allModels);
+      const bundleItems = await Promise.all(
+        allModels.map(async (item) => {
+          const [savedPersona, savedChat] = await Promise.all([
+            loadPersona(item.id),
+            loadChatSession(item.id),
+          ]);
+          return {
+            model: item,
+            memory: {
+              persona: savedPersona || getDefaultPersonaForModel(item, locale),
+              chatMessages: savedChat?.messages || [],
+            },
+          };
+        })
+      );
+      await exportHistoryBackupZip(bundleItems);
       showToast(t('toast.exportAllSuccess', { count: allModels.length }));
     } catch (err: any) {
       showToast(err?.message || t('toast.exportAllFailed'));
     } finally {
       setIsExportingAll(false);
     }
-  }, [isExportingAll, showToast, t]);
+  }, [isExportingAll, locale, showToast, t]);
 
   const handleImportFile = useCallback(
     async (file: File) => {
@@ -981,30 +1588,51 @@ export default function App() {
         const result = await importRigFromFile(file);
 
         if (result.kind === 'single') {
-          const imported = existingIds.has(result.model.id)
+          const { model: rawModel, persona: impPersona, chatMessages: impChat } = result.bundle;
+          const imported = existingIds.has(rawModel.id)
             ? {
-                ...result.model,
+                ...rawModel,
                 id: `imp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
               }
-            : result.model;
+            : rawModel;
 
           await saveHistoryModel(imported, 'imported');
+          if (impPersona) {
+            await savePersona({ ...impPersona, modelId: imported.id });
+          }
+          if (impChat && impChat.length > 0) {
+            await saveChatSession(imported.id, impChat);
+          }
           await refreshHistoryLists();
           applyModelToStage(imported);
+          if (impPersona) setPersona({ ...impPersona, modelId: imported.id });
+          if (impChat) setChatMessages(impChat);
           setHistoryOpen(false);
+          const memSuffix =
+            impChat && impChat.length > 0
+              ? t('toast.importMemorySuffix', { count: impChat.length })
+              : impPersona
+              ? t('toast.importPersonaSuffix')
+              : '';
           showToast(
-            t('toast.importSingleSuccess', { name: imported.name, count: imported.parts.length })
+            `${t('toast.importSingleSuccess', { name: imported.name, count: imported.parts.length })}${memSuffix}`
           );
           return;
         }
 
         const savedModels: AvatarModel[] = [];
-        for (const item of result.models) {
-          const toSave = existingIds.has(item.id)
-            ? { ...item, id: `imp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}` }
-            : item;
+        for (const entry of result.bundles) {
+          const toSave = existingIds.has(entry.model.id)
+            ? { ...entry.model, id: `imp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}` }
+            : entry.model;
           existingIds.add(toSave.id);
           await saveHistoryModel(toSave, 'imported');
+          if (entry.persona) {
+            await savePersona({ ...entry.persona, modelId: toSave.id });
+          }
+          if (entry.chatMessages && entry.chatMessages.length > 0) {
+            await saveChatSession(toSave.id, entry.chatMessages);
+          }
           savedModels.push(toSave);
         }
         await refreshHistoryLists();
@@ -1310,7 +1938,6 @@ export default function App() {
     { key: 'editLandmarks' as const, label: t('toggle.editLandmarks'), icon: Crosshair },
   ];
 
-  const currentLocaleOption = LOCALE_OPTIONS.find((o) => o.id === locale) || LOCALE_OPTIONS[0];
   const providerShortLabel = activeProvider === 'google' ? t('api.googleShort') : t('api.relayShort');
 
   // Pure OBS Browser Source / Clean Capture View (?obs=1 or toggled via OBS button)
@@ -1401,25 +2028,46 @@ export default function App() {
 
           <div className="h-5 w-[1px] bg-[#E5E0D6] shrink-0 hidden sm:block" />
 
-          <a
-            href="https://github.com/haskaomni/koma-rig"
-            target="_blank"
-            rel="noopener noreferrer"
-            title={t('app.githubTitle')}
-            className="hidden sm:inline-flex items-center gap-1.5 rounded-lg border border-[#E2DDD3] bg-[#FAF8F4] hover:border-[#1A1917]/35 hover:bg-white hover:text-[#1A1917] px-2 py-1.5 text-[11.5px] font-medium text-[#4C4843] transition shrink-0"
-          >
-            <svg
-              viewBox="0 0 24 24"
-              aria-hidden="true"
-              className="w-3.5 h-3.5 fill-current shrink-0"
+          {/* Dual Mode Switcher: Studio (Design & Rig) | Chat (Galgame) */}
+          <div className="inline-flex items-center rounded-lg border border-[#E2DDD3] bg-[#F4F1EA] p-0.5 shrink-0">
+            <button
+              type="button"
+              data-testid="mode-studio-btn"
+              onClick={() => handleSwitchMode('studio')}
+              title={t('mode.studioTitle')}
+              className={`inline-flex items-center gap-1 rounded-md px-2 sm:px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap transition cursor-pointer ${
+                appMode === 'studio'
+                  ? 'bg-white text-[#1A1917] shadow-xs'
+                  : 'text-[#66615B] hover:text-[#1A1917]'
+              }`}
             >
-              <path d="M12 0.5C5.37 0.5 0 5.87 0 12.5c0 5.3 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61-.546-1.387-1.333-1.756-1.333-1.756-1.089-.745.083-.729.083-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.295 24 17.8 24 12.5 24 5.87 18.627 0.5 12 0.5z" />
-            </svg>
-            <span className="hidden 2xl:inline">GitHub</span>
-          </a>
+              <Wrench className="w-3 h-3 shrink-0" />
+              <span>{t('mode.studio')}</span>
+            </button>
+            <button
+              type="button"
+              data-testid="mode-chat-btn"
+              onClick={() => handleSwitchMode('chat')}
+              title={t('mode.chatTitle')}
+              className={`inline-flex items-center gap-1 rounded-md px-2 sm:px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap transition cursor-pointer ${
+                appMode === 'chat'
+                  ? 'bg-[#254EDB] text-white shadow-xs'
+                  : 'text-[#66615B] hover:text-[#254EDB]'
+              }`}
+            >
+              <MessageSquareHeart className="w-3 h-3 shrink-0" />
+              <span>{t('mode.chat')}</span>
+              {chatMessages.length > 0 && appMode !== 'chat' && (
+                <span className="font-mono-num text-[9.5px] rounded bg-[#254EDB]/12 text-[#254EDB] px-1">
+                  {chatMessages.length}
+                </span>
+              )}
+            </button>
+          </div>
         </div>
 
-        {/* Center: Segmented Stage Controls & Backdrop Swatches */}
+        {/* Center: Segmented Stage Controls & Backdrop Swatches (Studio mode only) */}
+        {appMode === 'studio' && (
         <div className="hidden lg:flex items-center gap-2 shrink-0">
           <div className="inline-flex items-center rounded-lg border border-[#E2DDD3] bg-[#F6F4EE] p-0.5">
             {stageToggleButtons.map((btn) => {
@@ -1475,124 +2123,11 @@ export default function App() {
               );
             })}
           </div>
-
-          {/* OBS Clean Mode & Browser Source URL Dropdown */}
-          <div className="relative" ref={obsMenuRef}>
-            <button
-              type="button"
-              data-testid="obs-menu-btn"
-              onClick={() => setObsMenuOpen((v) => !v)}
-              title={t('obs.title')}
-              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-semibold whitespace-nowrap transition cursor-pointer ${
-                obsMenuOpen
-                  ? 'border-[#7C3AED] bg-[#7C3AED]/10 text-[#6D28D9]'
-                  : 'border-[#E2DDD3] bg-[#F6F4EE] hover:border-[#7C3AED]/45 hover:text-[#6D28D9] text-[#4C4843]'
-              }`}
-            >
-              <Tv className="w-3.5 h-3.5 shrink-0" />
-              <span>{t('obs.btn')}</span>
-            </button>
-            {obsMenuOpen && (
-              <div
-                data-testid="obs-menu-popover"
-                className="absolute right-0 mt-1.5 w-64 rounded-xl border border-[#DFD9CE] bg-white p-1.5 shadow-xl z-50 space-y-1"
-              >
-                <button
-                  type="button"
-                  data-testid="obs-enter-clean-btn"
-                  onClick={handleEnterObsMode}
-                  className="w-full text-left rounded-lg px-2.5 py-2 hover:bg-[#F5F2EB] transition cursor-pointer"
-                >
-                  <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[#1A1917]">
-                    <Tv className="w-3.5 h-3.5 text-[#7C3AED] shrink-0" />
-                    <span>{t('obs.enterClean')}</span>
-                  </div>
-                  <p className="text-[10.5px] text-[#7A746C] mt-0.5 leading-snug">
-                    {t('obs.enterCleanDesc')}
-                  </p>
-                </button>
-                <div className="h-[1px] bg-[#EFEBE2] my-0.5" />
-                <button
-                  type="button"
-                  data-testid="obs-copy-transparent-btn"
-                  onClick={() => handleCopyObsUrl('transparent')}
-                  className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-[11.5px] font-medium text-[#2A2825] hover:bg-[#EEF2FD] hover:text-[#254EDB] transition cursor-pointer"
-                >
-                  <Copy className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate">{t('obs.copyTransparent')}</span>
-                </button>
-                <button
-                  type="button"
-                  data-testid="obs-copy-chroma-btn"
-                  onClick={() => handleCopyObsUrl('chroma')}
-                  className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-[11.5px] font-medium text-[#2A2825] hover:bg-[#ECFDF5] hover:text-[#047857] transition cursor-pointer"
-                >
-                  <Copy className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate">{t('obs.copyChroma')}</span>
-                </button>
-                <p className="px-2.5 pt-1 pb-0.5 text-[10px] text-[#8C867D] leading-relaxed">
-                  {t('obs.copyHint')}
-                </p>
-              </div>
-            )}
-          </div>
         </div>
+        )}
 
-        {/* Right: Telemetry, Language Switcher, History, Import/Export, Settings & Create CTA */}
+        {/* Right: History, API Settings & Unified More Dropdown Menu */}
         <div className="flex items-center gap-1.5 shrink-0">
-          <div className="hidden 2xl:flex items-center gap-1.5 rounded-md border border-[#E5E0D6] bg-[#FAF8F4] px-2 py-1 font-mono-num text-[11px] text-[#4C4843]">
-            <span className="w-1.5 h-1.5 rounded-full bg-[#1F8A5B]" />
-            {fps} FPS
-          </div>
-
-          {/* Language Switcher (zh / en / ja) */}
-          <div className="relative" ref={langMenuRef}>
-            <button
-              type="button"
-              onClick={() => setLangMenuOpen((v) => !v)}
-              title={t('app.language')}
-              aria-label={t('app.language')}
-              data-testid="lang-switcher-btn"
-              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-medium whitespace-nowrap transition cursor-pointer ${
-                langMenuOpen
-                  ? 'border-[#254EDB] bg-[#254EDB]/10 text-[#254EDB]'
-                  : 'border-[#E2DDD3] bg-[#FAF8F4] hover:border-[#254EDB]/40 hover:text-[#254EDB] text-[#3B3834]'
-              }`}
-            >
-              <Globe className="w-3.5 h-3.5 shrink-0" />
-              <span>{currentLocaleOption.shortLabel}</span>
-            </button>
-            {langMenuOpen && (
-              <div
-                data-testid="lang-switcher-menu"
-                className="absolute right-0 mt-1.5 w-32 rounded-xl border border-[#DFD9CE] bg-white p-1 shadow-xl z-50"
-              >
-                {LOCALE_OPTIONS.map((opt) => {
-                  const active = opt.id === locale;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      data-testid={`lang-option-${opt.id}`}
-                      onClick={() => {
-                        setLocale(opt.id);
-                        setLangMenuOpen(false);
-                      }}
-                      className={`w-full flex items-center justify-between rounded-lg px-2.5 py-1.5 text-[11.5px] font-medium transition cursor-pointer ${
-                        active
-                          ? 'bg-[#EEF2FD] text-[#254EDB] font-semibold'
-                          : 'text-[#3B3834] hover:bg-[#F5F2EB]'
-                      }`}
-                    >
-                      <span>{opt.nativeLabel}</span>
-                      {active && <Check className="w-3.5 h-3.5 shrink-0" />}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
           <input
             ref={importInputRef}
             type="file"
@@ -1627,83 +2162,6 @@ export default function App() {
           </button>
 
           <button
-            onClick={() => importInputRef.current?.click()}
-            disabled={isImporting}
-            title={t('header.importTitle')}
-            className="hidden md:inline-flex items-center gap-1 rounded-lg border border-[#E2DDD3] bg-white hover:border-[#254EDB]/40 hover:text-[#254EDB] px-2 py-1.5 text-[11.5px] font-medium text-[#2A2825] whitespace-nowrap transition cursor-pointer disabled:opacity-50"
-          >
-            {isImporting ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-            ) : (
-              <Upload className="w-3.5 h-3.5 shrink-0" />
-            )}
-            {t('header.import')}
-          </button>
-
-          <div className="relative hidden md:block" ref={exportMenuRef}>
-            <button
-              type="button"
-              data-testid="header-export-btn"
-              onClick={() => setExportMenuOpen((v) => !v)}
-              disabled={isExporting || isExportingPsd}
-              title={t('header.exportTitle')}
-              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-[11.5px] font-medium whitespace-nowrap transition cursor-pointer disabled:opacity-50 ${
-                exportMenuOpen
-                  ? 'border-[#254EDB] bg-[#254EDB]/10 text-[#254EDB]'
-                  : 'border-[#E2DDD3] bg-white hover:border-[#1A1917]/30 text-[#2A2825]'
-              }`}
-            >
-              {isExporting || isExportingPsd ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-              ) : (
-                <Download className="w-3.5 h-3.5 shrink-0" />
-              )}
-              <span>{t('header.export')}</span>
-              <ChevronDown className="w-3 h-3 opacity-65 shrink-0" />
-            </button>
-            {exportMenuOpen && (
-              <div
-                data-testid="export-menu-popover"
-                className="absolute right-0 mt-1.5 w-64 rounded-xl border border-[#DFD9CE] bg-white p-1.5 shadow-xl z-50 space-y-1"
-              >
-                <button
-                  type="button"
-                  data-testid="export-psd-btn"
-                  onClick={handleExportPsd}
-                  disabled={isExportingPsd}
-                  className="w-full text-left rounded-lg px-2.5 py-2 hover:bg-[#EEF2FD] transition cursor-pointer disabled:opacity-50"
-                >
-                  <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[#1A1917]">
-                    <FileSpreadsheet className="w-3.5 h-3.5 text-[#254EDB] shrink-0" />
-                    <span>{t('header.exportPsd')}</span>
-                  </div>
-                  <p className="text-[10.5px] text-[#66615B] mt-0.5 leading-snug">
-                    {t('header.exportPsdDesc')}
-                  </p>
-                </button>
-                <button
-                  type="button"
-                  data-testid="export-zip-btn"
-                  onClick={() => {
-                    setExportMenuOpen(false);
-                    handleExportZip();
-                  }}
-                  disabled={isExporting}
-                  className="w-full text-left rounded-lg px-2.5 py-2 hover:bg-[#F5F2EB] transition cursor-pointer disabled:opacity-50"
-                >
-                  <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[#1A1917]">
-                    <Download className="w-3.5 h-3.5 text-[#4C4843] shrink-0" />
-                    <span>{t('header.exportZip')}</span>
-                  </div>
-                  <p className="text-[10.5px] text-[#66615B] mt-0.5 leading-snug">
-                    {t('header.exportZipDesc')}
-                  </p>
-                </button>
-              </div>
-            )}
-          </div>
-
-          <button
             onClick={() => {
               setMobileSheet('none');
               setSettingsOpen(true);
@@ -1721,45 +2179,235 @@ export default function App() {
             </span>
           </button>
 
-          <button
-            onClick={() => {
-              setMobileSheet('none');
-              setSelectedDraftForCreator(null);
-              setCreatorOpen(true);
-            }}
-            className="inline-flex items-center gap-1 sm:gap-1.5 rounded-lg bg-[#254EDB] hover:bg-[#1D40BC] px-2 sm:px-2.5 py-1.5 text-[11.5px] font-semibold text-white whitespace-nowrap shadow-xs transition cursor-pointer"
-          >
-            <ImagePlus className="w-3.5 h-3.5 shrink-0" />
-            <span>{t('header.replaceArt')}</span>
-          </button>
+          {/* Unified Top-Right Dropdown Menu (Import/Export, OBS, Language, GitHub, FPS) */}
+          <div className="relative" ref={moreMenuRef}>
+            <button
+              type="button"
+              data-testid="header-more-menu-btn"
+              onClick={() => setMoreMenuOpen((v) => !v)}
+              title={t('header.moreMenu')}
+              aria-label={t('header.moreMenu')}
+              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11.5px] font-medium whitespace-nowrap transition cursor-pointer ${
+                moreMenuOpen
+                  ? 'border-[#254EDB] bg-[#254EDB]/10 text-[#254EDB]'
+                  : 'border-[#E2DDD3] bg-[#FAF8F4] hover:border-[#254EDB]/40 hover:text-[#254EDB] text-[#2A2825]'
+              }`}
+            >
+              {isImporting || isExporting || isExportingPsd ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 text-[#254EDB]" />
+              ) : (
+                <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span className="hidden sm:inline">{t('header.moreMenu')}</span>
+              <ChevronDown className="w-3 h-3 opacity-65 shrink-0" />
+            </button>
+
+            {moreMenuOpen && (
+              <div
+                data-testid="header-more-menu-popover"
+                className="absolute right-0 mt-1.5 w-72 max-w-[calc(100vw-1rem)] rounded-xl border border-[#DFD9CE] bg-white p-1.5 shadow-2xl z-50 space-y-1.5"
+              >
+                {/* Section 1: Assets & Export */}
+                <div>
+                  <div className="px-2.5 pt-1 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[#8C867D]">
+                    {t('header.menuSectionFiles')}
+                  </div>
+
+                  {/* Quick shortcut to Replace Art when left rail is hidden (mobile/tablet or chat mode) */}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      setMobileSheet('none');
+                      setSelectedDraftForCreator(null);
+                      setCreatorOpen(true);
+                    }}
+                    className={`${
+                      appMode === 'studio' ? 'lg:hidden ' : ''
+                    }w-full flex items-center gap-2 rounded-lg px-2.5 py-2 text-[12px] font-semibold text-[#254EDB] hover:bg-[#EEF2FD] transition cursor-pointer`}
+                  >
+                    <ImagePlus className="w-3.5 h-3.5 shrink-0" />
+                    <span>{t('header.replaceArt')}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      importInputRef.current?.click();
+                    }}
+                    disabled={isImporting}
+                    className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-[12px] font-medium text-[#2A2825] hover:bg-[#F5F2EB] transition cursor-pointer disabled:opacity-50"
+                  >
+                    {isImporting ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 text-[#254EDB]" />
+                    ) : (
+                      <Upload className="w-3.5 h-3.5 shrink-0 text-[#4C4843]" />
+                    )}
+                    <span className="truncate">{t('header.import')} (.zip / .json)</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="export-zip-btn"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      handleExportZip();
+                    }}
+                    disabled={isExporting}
+                    className="w-full text-left rounded-lg px-2.5 py-2 hover:bg-[#F5F2EB] transition cursor-pointer disabled:opacity-50"
+                  >
+                    <div className="flex items-center gap-2 text-[12px] font-semibold text-[#1A1917]">
+                      <Download className="w-3.5 h-3.5 text-[#4C4843] shrink-0" />
+                      <span>{t('header.exportZip')}</span>
+                    </div>
+                    <p className="text-[10.5px] text-[#66615B] mt-0.5 leading-snug pl-5.5">
+                      {t('header.exportZipDesc')}
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="export-psd-btn"
+                    onClick={handleExportPsd}
+                    disabled={isExportingPsd}
+                    className="w-full text-left rounded-lg px-2.5 py-2 hover:bg-[#EEF2FD] transition cursor-pointer disabled:opacity-50"
+                  >
+                    <div className="flex items-center gap-2 text-[12px] font-semibold text-[#1A1917]">
+                      <FileSpreadsheet className="w-3.5 h-3.5 text-[#254EDB] shrink-0" />
+                      <span>{t('header.exportPsd')}</span>
+                    </div>
+                    <p className="text-[10.5px] text-[#66615B] mt-0.5 leading-snug pl-5.5">
+                      {t('header.exportPsdDesc')}
+                    </p>
+                  </button>
+                </div>
+
+                <div className="h-[1px] bg-[#EFEBE2] mx-1.5" />
+
+                {/* Section 2: OBS Streaming */}
+                <div>
+                  <div className="px-2.5 pt-0.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[#8C867D]">
+                    {t('header.menuSectionObs')}
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="obs-enter-clean-btn"
+                    onClick={handleEnterObsMode}
+                    className="w-full text-left rounded-lg px-2.5 py-1.5 hover:bg-[#F5F3FF] transition cursor-pointer"
+                  >
+                    <div className="flex items-center gap-2 text-[12px] font-semibold text-[#1A1917]">
+                      <Tv className="w-3.5 h-3.5 text-[#7C3AED] shrink-0" />
+                      <span>{t('obs.enterClean')}</span>
+                    </div>
+                    <p className="text-[10px] text-[#7A746C] mt-0.5 leading-snug pl-5.5">
+                      {t('obs.enterCleanDesc')}
+                    </p>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="obs-copy-transparent-btn"
+                    onClick={() => handleCopyObsUrl('transparent')}
+                    className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-[11.5px] font-medium text-[#2A2825] hover:bg-[#EEF2FD] hover:text-[#254EDB] transition cursor-pointer"
+                  >
+                    <Copy className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">{t('obs.copyTransparent')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="obs-copy-chroma-btn"
+                    onClick={() => handleCopyObsUrl('chroma')}
+                    className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-[11.5px] font-medium text-[#2A2825] hover:bg-[#ECFDF5] hover:text-[#047857] transition cursor-pointer"
+                  >
+                    <Copy className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">{t('obs.copyChroma')}</span>
+                  </button>
+                </div>
+
+                <div className="h-[1px] bg-[#EFEBE2] mx-1.5" />
+
+                {/* Section 3: Language & About */}
+                <div className="px-2 pb-1 space-y-2">
+                  <div className="px-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#8C867D] flex items-center gap-1">
+                    <Globe className="w-3 h-3" />
+                    <span>{t('header.menuSectionPrefs')}</span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1 rounded-lg bg-[#F4F1EA] p-0.5">
+                    {LOCALE_OPTIONS.map((opt) => {
+                      const active = opt.id === locale;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          data-testid={`lang-option-${opt.id}`}
+                          onClick={() => setLocale(opt.id)}
+                          className={`rounded-md py-1 text-[11px] font-medium transition cursor-pointer ${
+                            active
+                              ? 'bg-white text-[#254EDB] shadow-xs font-semibold'
+                              : 'text-[#5D5851] hover:text-[#1A1917]'
+                          }`}
+                        >
+                          {opt.nativeLabel}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="flex items-center justify-between pt-0.5 px-0.5">
+                    <a
+                      href="https://github.com/haskaomni/koma-rig"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title={t('app.githubTitle')}
+                      className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[#4C4843] hover:text-[#1A1917] transition"
+                    >
+                      <svg
+                        viewBox="0 0 24 24"
+                        aria-hidden="true"
+                        className="w-3.5 h-3.5 fill-current shrink-0"
+                      >
+                        <path d="M12 0.5C5.37 0.5 0 5.87 0 12.5c0 5.3 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61-.546-1.387-1.333-1.756-1.333-1.756-1.089-.745.083-.729.083-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.295 24 17.8 24 12.5 24 5.87 18.627 0.5 12 0.5z" />
+                      </svg>
+                      <span>GitHub</span>
+                    </a>
+                    <span className="inline-flex items-center gap-1.5 rounded bg-[#FAF8F4] border border-[#E5E0D6] px-1.5 py-0.5 font-mono-num text-[10px] text-[#4C4843]">
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#1F8A5B]" />
+                      {fps} FPS
+                    </span>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       </header>
 
-      {/* MAIN 3-COLUMN WORKSPACE (Desktop) / FULL-WIDTH STAGE + BOTTOM BAR & SHEETS (Mobile/Tablet) */}
+      {/* MAIN WORKSPACE: Studio 3-Column OR Full-Bleed Galgame Chat Mode */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
-        {/* LEFT RAIL (Desktop >= lg): Active Character Card + Parts Layers Stack */}
-        <PartsLayerRail
-          className="hidden lg:flex w-[268px] shrink-0 h-full bg-[#FAF8F4] border-r border-[#E4DFD5] flex-col z-20"
-          model={model}
-          historyRecords={historyRecords}
-          loadingRecordId={loadingRecordId}
-          highlightedPartId={highlightedPartId}
-          hasApiKey={hasApiKey}
-          onTogglePartVisible={handleTogglePartVisible}
-          onMovePartZ={handleMovePartZ}
-          onHighlightPart={setHighlightedPartId}
-          onRegeneratePart={handleRegeneratePart}
-          onOpenCreator={() => {
-            setSelectedDraftForCreator(null);
-            setCreatorOpen(true);
-          }}
-          onSelectHistoryRecord={handleSelectHistoryRecord}
-          onSelectPreset={handleSelectPreset}
-          onOpenHistory={() => setHistoryOpen(true)}
-          onQuickImport={() => importInputRef.current?.click()}
-        />
+        {/* LEFT RAIL (Desktop >= lg, Studio Mode only): Active Character Card + Parts Layers Stack */}
+        {appMode === 'studio' && (
+          <PartsLayerRail
+            className="hidden lg:flex w-[268px] shrink-0 h-full bg-[#FAF8F4] border-r border-[#E4DFD5] flex-col z-20"
+            model={model}
+            historyRecords={historyRecords}
+            loadingRecordId={loadingRecordId}
+            highlightedPartId={highlightedPartId}
+            hasApiKey={hasApiKey}
+            onTogglePartVisible={handleTogglePartVisible}
+            onMovePartZ={handleMovePartZ}
+            onHighlightPart={setHighlightedPartId}
+            onRegeneratePart={handleRegeneratePart}
+            onOpenCreator={() => {
+              setSelectedDraftForCreator(null);
+              setCreatorOpen(true);
+            }}
+            onSelectHistoryRecord={handleSelectHistoryRecord}
+            onSelectPreset={handleSelectPreset}
+            onOpenHistory={() => setHistoryOpen(true)}
+            onQuickImport={() => importInputRef.current?.click()}
+          />
+        )}
 
-        {/* CENTER STAGE + BOTTOM PERFORMANCE DOCK / MOBILE CONTROL BAR */}
+        {/* CENTER STAGE + BOTTOM PERFORMANCE DOCK / GALGAME CHAT OVERLAY */}
         <main className="relative flex-1 h-full min-w-0 overflow-hidden flex flex-col">
           {/* Interactive Live2D Canvas Area */}
           <div className="relative flex-1 min-h-0 w-full overflow-hidden">
@@ -1771,8 +2419,10 @@ export default function App() {
               activeMotions={activeMotions}
               isRecording={isRecording}
               obsMode={false}
+              chatMode={appMode === 'chat'}
+              speechDriveRef={speechDriveRef}
               lipSyncEngine={lipSyncEngineRef.current || undefined}
-              highlightedPartId={highlightedPartId}
+              highlightedPartId={appMode === 'chat' ? null : highlightedPartId}
               resetCameraTrigger={resetCameraTrigger}
               onFpsUpdate={setFps}
               onEffectiveParamsSample={setLiveParams}
@@ -1783,8 +2433,41 @@ export default function App() {
               }
             />
 
+            {/* GALGAME CHAT OVERLAY (Chat Mode) */}
+            {appMode === 'chat' && (
+              <GalgameChatOverlay
+                persona={persona}
+                messages={chatMessages}
+                activeExpression={activeExpression}
+                activeMotion={activeChatMotion}
+                activeDisplayText={typedDisplayText}
+                isTyping={isChatTyping}
+                background={settings.background}
+                hasApiKey={hasApiKey}
+                isStreaming={isChatStreaming}
+                isExporting={isExporting}
+                errorText={chatError}
+                onSendMessage={handleSendChatMessage}
+                onStopStreaming={handleStopChatStreaming}
+                onSkipTyping={handleSkipTypewriter}
+                onReplayLast={handleReplayLastChat}
+                onRegenerateLast={handleRegenerateLastChat}
+                onClearChat={handleClearChat}
+                onOpenPersonaDrawer={() => setChatPersonaDrawerOpen(true)}
+                onOpenApiSettings={() => setSettingsOpen(true)}
+                onExportBundle={handleExportZip}
+                onToggleBackground={() =>
+                  setSettings((s) => ({
+                    ...s,
+                    background: s.background === 'ink' ? 'paper' : 'ink',
+                  }))
+                }
+                onDismissError={() => setChatError(null)}
+              />
+            )}
+
             {/* Floating Live Recording Control Bar (pure UI overlay, never baked into exported video) */}
-            {isRecording && (
+            {appMode === 'studio' && isRecording && (
               <div className="absolute top-3 sm:top-12 left-1/2 -translate-x-1/2 z-30 pointer-events-auto max-w-[94%]">
                 <div className="inline-flex items-center gap-2 sm:gap-2.5 rounded-full border border-[#DC2626]/35 bg-[#1A1917]/92 backdrop-blur-md px-3 sm:px-3.5 py-1.5 text-xs text-white shadow-xl">
                   <span className="inline-flex items-center gap-1.5 font-semibold text-[#FCA5A5] whitespace-nowrap">
@@ -1812,7 +2495,8 @@ export default function App() {
               </div>
             )}
 
-            {/* Subtle top-left interaction legend (Desktop) + live autonomous performance pill */}
+            {/* Subtle top-left interaction legend (Desktop, Studio mode) + live autonomous performance pill */}
+            {appMode === 'studio' && (
             <div className="pointer-events-none absolute top-3 left-3 sm:top-4 sm:left-4 z-20 flex items-center gap-2 flex-wrap max-w-[78%] sm:max-w-none">
               <div
                 className={`hidden md:inline-flex items-center gap-2 rounded-md px-2.5 py-1 text-[10.5px] backdrop-blur-sm border ${
@@ -1845,8 +2529,10 @@ export default function App() {
                 </div>
               )}
             </div>
+            )}
 
-            {/* Tablet-only (md..lg) Floating Drawer Triggers since sidebars collapse below lg */}
+            {/* Tablet-only (md..lg) Floating Drawer Triggers since sidebars collapse below lg (Studio mode) */}
+            {appMode === 'studio' && (
             <div className="hidden md:flex lg:hidden absolute top-3 right-3 z-20 items-center gap-1.5 pointer-events-auto">
               <button
                 type="button"
@@ -1885,8 +2571,10 @@ export default function App() {
                 {t('mobile.tabStage')}
               </button>
             </div>
+            )}
 
-            {/* DESKTOP / TABLET BOTTOM FLOATING PERFORMANCE DOCK (>= md) */}
+            {/* DESKTOP / TABLET BOTTOM FLOATING PERFORMANCE DOCK (>= md, Studio mode) */}
+            {appMode === 'studio' && (
             <div className="hidden md:block absolute bottom-3.5 left-1/2 -translate-x-1/2 z-20 max-w-[96%] pointer-events-auto">
               <div className="flex flex-col gap-1.5 rounded-xl border border-[#DFD9CE] bg-white/90 backdrop-blur-xl px-3 py-2 shadow-[0_8px_24px_rgba(26,25,23,0.09)]">
                 {/* Row 1: Expressions + View Reset */}
@@ -2045,6 +2733,7 @@ export default function App() {
                 </div>
               </div>
             </div>
+            )}
 
             {/* Floating Toast (capped width & 2-line clamp, click to dismiss) */}
             {toast && (
@@ -2060,7 +2749,8 @@ export default function App() {
             )}
           </div>
 
-          {/* MOBILE BOTTOM CONTROL DOCK + TOOL BAR (< md) */}
+          {/* MOBILE BOTTOM CONTROL DOCK + TOOL BAR (< md, Studio mode only) */}
+          {appMode === 'studio' && (
           <div
             data-testid="mobile-bottom-dock"
             className="md:hidden shrink-0 bg-white/95 backdrop-blur-xl border-t border-[#E4DFD5] pb-safe z-20"
@@ -2191,17 +2881,101 @@ export default function App() {
               </button>
             </div>
           </div>
+          )}
         </main>
 
-        {/* RIGHT RAIL (Desktop >= lg): Tabbed Hardware Fader Rig Inspector */}
-        <ParamSidebar
-          className="hidden lg:flex w-[306px] shrink-0 h-full bg-[#FAF8F4] border-l border-[#E4DFD5] flex-col z-20"
-          params={params}
-          liveParams={liveParams}
-          onParamChange={handleParamChange}
-          onResetParams={handleResetParams}
-        />
+        {/* RIGHT RAIL (Desktop >= lg, Studio mode): Params | Persona Switcher */}
+        {appMode === 'studio' && (
+          <div className="hidden lg:flex w-[308px] shrink-0 h-full bg-[#FAF8F4] border-l border-[#E4DFD5] flex-col z-20">
+            <div className="px-3 pt-2 pb-2 border-b border-[#E4DFD5] bg-white shrink-0">
+              <div className="grid grid-cols-2 gap-1 rounded-lg bg-[#EFECE4] p-0.5">
+                <button
+                  type="button"
+                  data-testid="right-tab-params"
+                  onClick={() => setRightRailTab('params')}
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-md py-1.5 text-[11.5px] font-semibold transition cursor-pointer ${
+                    rightRailTab === 'params'
+                      ? 'bg-white text-[#1A1917] shadow-xs'
+                      : 'text-[#6D675F] hover:text-[#1A1917]'
+                  }`}
+                >
+                  <Sliders className="w-3.5 h-3.5" />
+                  {t('rail.tabParams')}
+                </button>
+                <button
+                  type="button"
+                  data-testid="right-tab-persona"
+                  onClick={() => setRightRailTab('persona')}
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-md py-1.5 text-[11.5px] font-semibold transition cursor-pointer ${
+                    rightRailTab === 'persona'
+                      ? 'bg-white text-[#254EDB] shadow-xs'
+                      : 'text-[#6D675F] hover:text-[#1A1917]'
+                  }`}
+                >
+                  <MessageSquareHeart className="w-3.5 h-3.5" />
+                  {t('rail.tabPersona')}
+                </button>
+              </div>
+            </div>
+
+            {rightRailTab === 'params' ? (
+              <ParamSidebar
+                className="flex-1 min-h-0 flex flex-col bg-[#FAF8F4]"
+                params={params}
+                liveParams={liveParams}
+                onParamChange={handleParamChange}
+                onResetParams={handleResetParams}
+              />
+            ) : (
+              <PersonaEditorPanel
+                persona={persona}
+                messageCount={chatMessages.length}
+                hasApiKey={hasApiKey}
+                isGenerating={isGeneratingPersona}
+                savedIndicator={personaSaved}
+                showEnterChatCta={true}
+                onChange={handlePersonaChange}
+                onGenerateFromImage={handleGeneratePersonaFromImage}
+                onResetDefault={handleResetPersona}
+                onEnterChatMode={handleEnterChatMode}
+                onOpenApiSettings={() => setSettingsOpen(true)}
+              />
+            )}
+          </div>
+        )}
       </div>
+
+      {/* CHAT MODE SLIDE-OVER PERSONA EDITOR DRAWER */}
+      {appMode === 'chat' && chatPersonaDrawerOpen && (
+        <div
+          className="fixed inset-0 z-40 flex justify-end bg-[#1A1917]/35 backdrop-blur-xs"
+          onClick={() => setChatPersonaDrawerOpen(false)}
+        >
+          <div
+            data-testid="chat-persona-drawer"
+            className="w-full sm:w-[390px] max-w-[94vw] h-full bg-[#FAF8F4] sm:border-l border-[#DFD9CE] shadow-2xl flex flex-col text-[#1A1917]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-[#E5E0D6] bg-white flex items-center gap-2 shrink-0">
+              <MessageSquareHeart className="w-4 h-4 text-[#254EDB]" />
+              <h3 className="text-sm font-bold flex-1 truncate">{t('persona.title')}</h3>
+            </div>
+            <PersonaEditorPanel
+              persona={persona}
+              messageCount={chatMessages.length}
+              hasApiKey={hasApiKey}
+              isGenerating={isGeneratingPersona}
+              savedIndicator={personaSaved}
+              showEnterChatCta={false}
+              onChange={handlePersonaChange}
+              onGenerateFromImage={handleGeneratePersonaFromImage}
+              onResetDefault={handleResetPersona}
+              onOpenApiSettings={() => setSettingsOpen(true)}
+              onClose={() => setChatPersonaDrawerOpen(false)}
+            />
+          </div>
+        </div>
+      )}
 
       {/* MOBILE / TABLET BOTTOM SHEETS (< lg) */}
       {mobileSheet === 'parts' && (
@@ -2266,14 +3040,60 @@ export default function App() {
             <div className="flex justify-center py-2 bg-white/90 shrink-0">
               <div className="w-10 h-1 rounded-full bg-[#D7D1C5]" />
             </div>
-            <ParamSidebar
-              className="w-full flex-1 min-h-0 bg-[#FAF8F4] flex flex-col"
-              params={params}
-              liveParams={liveParams}
-              onParamChange={handleParamChange}
-              onResetParams={handleResetParams}
-              onClose={() => setMobileSheet('none')}
-            />
+            <div className="px-3 pb-2 bg-white border-b border-[#E4DFD5] shrink-0">
+              <div className="grid grid-cols-2 gap-1 rounded-lg bg-[#EFECE4] p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setRightRailTab('params')}
+                  className={`inline-flex items-center justify-center gap-1 rounded-md py-1 text-[11.5px] font-semibold cursor-pointer ${
+                    rightRailTab === 'params'
+                      ? 'bg-white text-[#1A1917] shadow-xs'
+                      : 'text-[#6D675F]'
+                  }`}
+                >
+                  <Sliders className="w-3.5 h-3.5" />
+                  {t('rail.tabParams')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRightRailTab('persona')}
+                  className={`inline-flex items-center justify-center gap-1 rounded-md py-1 text-[11.5px] font-semibold cursor-pointer ${
+                    rightRailTab === 'persona'
+                      ? 'bg-white text-[#254EDB] shadow-xs'
+                      : 'text-[#6D675F]'
+                  }`}
+                >
+                  <MessageSquareHeart className="w-3.5 h-3.5" />
+                  {t('rail.tabPersona')}
+                </button>
+              </div>
+            </div>
+            {rightRailTab === 'params' ? (
+              <ParamSidebar
+                className="w-full flex-1 min-h-0 bg-[#FAF8F4] flex flex-col"
+                params={params}
+                liveParams={liveParams}
+                onParamChange={handleParamChange}
+                onResetParams={handleResetParams}
+                onClose={() => setMobileSheet('none')}
+              />
+            ) : (
+              <PersonaEditorPanel
+                className="w-full flex-1 min-h-0 bg-[#FAF8F4] flex flex-col"
+                persona={persona}
+                messageCount={chatMessages.length}
+                hasApiKey={hasApiKey}
+                isGenerating={isGeneratingPersona}
+                savedIndicator={personaSaved}
+                showEnterChatCta={true}
+                onChange={handlePersonaChange}
+                onGenerateFromImage={handleGeneratePersonaFromImage}
+                onResetDefault={handleResetPersona}
+                onEnterChatMode={handleEnterChatMode}
+                onOpenApiSettings={() => setSettingsOpen(true)}
+                onClose={() => setMobileSheet('none')}
+              />
+            )}
           </div>
         </div>
       )}

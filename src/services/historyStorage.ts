@@ -1,5 +1,8 @@
 import type {
   AvatarModel,
+  CharacterPersona,
+  ChatMessage,
+  ChatSessionRecord,
   HistoryRecordMeta,
   HistorySourceType,
   RigPart,
@@ -7,10 +10,12 @@ import type {
 } from '../types/rig';
 
 const DB_NAME = 'komarig_atelier_history_v1';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_META = 'models_meta';
 const STORE_PAYLOAD = 'models_payload';
 const STORE_DRAFTS = 'upload_drafts';
+const STORE_PERSONAS = 'personas';
+const STORE_CHATS = 'chat_sessions';
 const ACTIVE_MODEL_STORAGE_KEY = 'komarig_active_model_id_v1';
 const MAX_UPLOAD_DRAFTS = 12;
 
@@ -69,6 +74,12 @@ function openDb(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(STORE_DRAFTS)) {
         const draftStore = db.createObjectStore(STORE_DRAFTS, { keyPath: 'id' });
         draftStore.createIndex('createdAt', 'createdAt', { unique: false });
+      }
+      if (!db.objectStoreNames.contains(STORE_PERSONAS)) {
+        db.createObjectStore(STORE_PERSONAS, { keyPath: 'modelId' });
+      }
+      if (!db.objectStoreNames.contains(STORE_CHATS)) {
+        db.createObjectStore(STORE_CHATS, { keyPath: 'modelId' });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -385,18 +396,129 @@ export async function renameHistoryModel(id: string, nextName: string): Promise<
 
 export async function deleteHistoryModel(id: string): Promise<void> {
   const db = await openDb();
-  const tx = db.transaction([STORE_META, STORE_PAYLOAD], 'readwrite');
+  const tx = db.transaction([STORE_META, STORE_PAYLOAD, STORE_PERSONAS, STORE_CHATS], 'readwrite');
   tx.objectStore(STORE_META).delete(id);
   tx.objectStore(STORE_PAYLOAD).delete(id);
+  tx.objectStore(STORE_PERSONAS).delete(id);
+  tx.objectStore(STORE_CHATS).delete(id);
   await txComplete(tx);
 }
 
 export async function clearAllHistory(): Promise<void> {
   const db = await openDb();
-  const tx = db.transaction([STORE_META, STORE_PAYLOAD], 'readwrite');
+  const metaTx = db.transaction(STORE_META, 'readonly');
+  const existingMetas = await requestToPromise<HistoryRecordMeta[]>(
+    metaTx.objectStore(STORE_META).getAll()
+  );
+  const customIds = new Set(existingMetas.map((m) => m.id));
+
+  const tx = db.transaction([STORE_META, STORE_PAYLOAD, STORE_PERSONAS, STORE_CHATS], 'readwrite');
   tx.objectStore(STORE_META).clear();
   tx.objectStore(STORE_PAYLOAD).clear();
+  const personaStore = tx.objectStore(STORE_PERSONAS);
+  const chatStore = tx.objectStore(STORE_CHATS);
+  for (const id of customIds) {
+    personaStore.delete(id);
+    chatStore.delete(id);
+  }
   await txComplete(tx);
+}
+
+export async function loadPersona(modelId: string): Promise<CharacterPersona | null> {
+  if (!isIndexedDbAvailable() || !modelId) return null;
+  try {
+    const db = await openDb();
+    const tx = db.transaction(STORE_PERSONAS, 'readonly');
+    const record = await requestToPromise<CharacterPersona | undefined>(
+      tx.objectStore(STORE_PERSONAS).get(modelId)
+    );
+    return record || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function savePersona(persona: CharacterPersona): Promise<void> {
+  if (!isIndexedDbAvailable() || !persona.modelId) return;
+  const db = await openDb();
+  const tx = db.transaction(STORE_PERSONAS, 'readwrite');
+  tx.objectStore(STORE_PERSONAS).put({
+    ...persona,
+    updatedAt: persona.updatedAt || Date.now(),
+  });
+  await txComplete(tx);
+}
+
+export async function deletePersona(modelId: string): Promise<void> {
+  if (!isIndexedDbAvailable() || !modelId) return;
+  const db = await openDb();
+  const tx = db.transaction(STORE_PERSONAS, 'readwrite');
+  tx.objectStore(STORE_PERSONAS).delete(modelId);
+  await txComplete(tx);
+}
+
+export async function loadChatSession(modelId: string): Promise<ChatSessionRecord | null> {
+  if (!isIndexedDbAvailable() || !modelId) return null;
+  try {
+    const db = await openDb();
+    const tx = db.transaction(STORE_CHATS, 'readonly');
+    const record = await requestToPromise<ChatSessionRecord | undefined>(
+      tx.objectStore(STORE_CHATS).get(modelId)
+    );
+    return record || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveChatSession(modelId: string, messages: ChatMessage[]): Promise<void> {
+  if (!isIndexedDbAvailable() || !modelId) return;
+  const db = await openDb();
+  const tx = db.transaction(STORE_CHATS, 'readwrite');
+  const record: ChatSessionRecord = {
+    modelId,
+    messages,
+    updatedAt: Date.now(),
+  };
+  tx.objectStore(STORE_CHATS).put(record);
+  await txComplete(tx);
+}
+
+export async function clearChatSession(modelId: string): Promise<void> {
+  if (!isIndexedDbAvailable() || !modelId) return;
+  const db = await openDb();
+  const tx = db.transaction(STORE_CHATS, 'readwrite');
+  tx.objectStore(STORE_CHATS).delete(modelId);
+  await txComplete(tx);
+}
+
+export async function listCharacterMemoryMeta(): Promise<
+  Record<string, { hasPersona: boolean; messageCount: number; lastChatAt?: number }>
+> {
+  if (!isIndexedDbAvailable()) return {};
+  try {
+    const db = await openDb();
+    const tx = db.transaction([STORE_PERSONAS, STORE_CHATS], 'readonly');
+    const [personas, chats] = await Promise.all([
+      requestToPromise<CharacterPersona[]>(tx.objectStore(STORE_PERSONAS).getAll()),
+      requestToPromise<ChatSessionRecord[]>(tx.objectStore(STORE_CHATS).getAll()),
+    ]);
+    const map: Record<string, { hasPersona: boolean; messageCount: number; lastChatAt?: number }> = {};
+    for (const p of personas) {
+      map[p.modelId] = { hasPersona: true, messageCount: 0 };
+    }
+    for (const c of chats) {
+      const prev = map[c.modelId] || { hasPersona: false, messageCount: 0 };
+      map[c.modelId] = {
+        ...prev,
+        messageCount: Array.isArray(c.messages) ? c.messages.length : 0,
+        lastChatAt: c.updatedAt,
+      };
+    }
+    return map;
+  } catch {
+    return {};
+  }
 }
 
 export async function saveUploadDraft(input: {

@@ -112,7 +112,34 @@ export interface AvatarModel {
 }
 
 export type ExpressionId = 'normal' | 'tsun' | 'blush' | 'wink' | 'surprised' | 'sleepy';
-export type MotionId = 'nod' | 'tilt' | 'talk' | 'breeze' | 'bounce';
+export type MotionId =
+  | 'nod'
+  | 'tilt'
+  | 'talk'
+  | 'breeze'
+  | 'bounce'
+  | 'shake'
+  | 'shy'
+  | 'laugh'
+  | 'sigh';
+export type SpeechTone = 'soft' | 'normal' | 'excited' | 'playful';
+export type GazeTarget = 'center' | 'away' | 'up' | 'down';
+
+export interface PerformanceBeat {
+  charIndex: number;
+  expression?: ExpressionId;
+  motion?: MotionId;
+  tone?: SpeechTone;
+  gaze?: GazeTarget;
+}
+
+export interface SpeechDriveState {
+  active: boolean;
+  targetMouth: number;
+  tone: SpeechTone;
+  gaze: GazeTarget;
+  energy: number;
+}
 export type StageBackground = 'paper' | 'grid' | 'chroma' | 'ink' | 'transparent';
 
 export interface ViewerSettings {
@@ -191,4 +218,38 @@ export interface UploadDraftRecord {
   height: number;
   createdAt: number;
   sizeBytes: number;
+}
+
+export type AppMode = 'studio' | 'chat';
+
+export interface CharacterPersona {
+  modelId: string;
+  displayName: string;
+  tagline: string;
+  personality: string;
+  speakingStyle: string;
+  backstory: string;
+  userCallName: string;
+  greeting: string;
+  greetingExpression?: ExpressionId;
+  sampleDialogue?: string;
+  updatedAt: number;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  expression?: ExpressionId;
+  motion?: MotionId;
+  tone?: SpeechTone;
+  gaze?: GazeTarget;
+  beats?: PerformanceBeat[];
+  timestamp: number;
+}
+
+export interface ChatSessionRecord {
+  modelId: string;
+  messages: ChatMessage[];
+  updatedAt: number;
 }
