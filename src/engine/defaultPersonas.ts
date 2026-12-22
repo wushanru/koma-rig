@@ -158,6 +158,131 @@ function cleanModelNameForDisplay(rawName: string): string {
     .trim();
 }
 
+export function getBlankPersonaTemplate(locale: Locale = 'zh'): string {
+  if (locale === 'en') {
+    return [
+      'Tagline: ',
+      'Calls You: ',
+      'Personality: ',
+      'Speaking Style: ',
+      'Backstory & Likes: ',
+      'Opening Greeting: ',
+      'Sample Dialogue: ',
+    ].join('\n');
+  }
+  if (locale === 'ja') {
+    return [
+      '【肩書き・タグ】',
+      '【あなたの呼び方】',
+      '【性格】',
+      '【口調・口癖】',
+      '【背景・好きなもの】',
+      '【最初のセリフ】',
+      '【サンプル会話】',
+    ].join('\n');
+  }
+  return [
+    '【身份标签】',
+    '【对你的称呼】',
+    '【性格特征】',
+    '【说话风格】',
+    '【背景与喜好】',
+    '【开场白】',
+    '【示例对话】',
+  ].join('\n');
+}
+
+export function formatPersonaProfileText(
+  persona: Partial<CharacterPersona>,
+  locale: Locale = 'zh'
+): string {
+  if (typeof persona.profileText === 'string' && persona.profileText.trim()) {
+    return persona.profileText;
+  }
+  if (locale === 'en') {
+    const blocks: string[] = [
+      `Tagline: ${persona.tagline?.trim() || ''}`,
+      `Calls You: ${persona.userCallName?.trim() || 'you'}`,
+      `Personality: ${persona.personality?.trim() || ''}`,
+      `Speaking Style: ${persona.speakingStyle?.trim() || ''}`,
+      `Backstory & Likes: ${persona.backstory?.trim() || ''}`,
+      `Opening Greeting: ${persona.greeting?.trim() || ''}`,
+    ];
+    if (persona.sampleDialogue?.trim()) {
+      blocks.push(`Sample Dialogue:\n${persona.sampleDialogue.trim()}`);
+    }
+    return blocks.join('\n\n');
+  }
+  if (locale === 'ja') {
+    const blocks: string[] = [
+      `【肩書き・タグ】${persona.tagline?.trim() || ''}`,
+      `【あなたの呼び方】${persona.userCallName?.trim() || 'あなた'}`,
+      `【性格】${persona.personality?.trim() || ''}`,
+      `【口調・口癖】${persona.speakingStyle?.trim() || ''}`,
+      `【背景・好きなもの】${persona.backstory?.trim() || ''}`,
+      `【最初のセリフ】${persona.greeting?.trim() || ''}`,
+    ];
+    if (persona.sampleDialogue?.trim()) {
+      blocks.push(`【サンプル会話】\n${persona.sampleDialogue.trim()}`);
+    }
+    return blocks.join('\n\n');
+  }
+  const blocks: string[] = [
+    `【身份标签】${persona.tagline?.trim() || ''}`,
+    `【对你的称呼】${persona.userCallName?.trim() || '你'}`,
+    `【性格特征】${persona.personality?.trim() || ''}`,
+    `【说话风格】${persona.speakingStyle?.trim() || ''}`,
+    `【背景与喜好】${persona.backstory?.trim() || ''}`,
+    `【开场白】${persona.greeting?.trim() || ''}`,
+  ];
+  if (persona.sampleDialogue?.trim()) {
+    blocks.push(`【示例对话】\n${persona.sampleDialogue.trim()}`);
+  }
+  return blocks.join('\n\n');
+}
+
+const SECTION_HEADER_RE = /^(?:【([^】]+)】|(Tagline|Calls You|Personality|Speaking Style|Backstory & Likes|Backstory|Opening Greeting|Greeting|Sample Dialogue)\s*[:：])\s*(.*)$/i;
+
+export function extractMetaFromProfileText(
+  profileText: string,
+  fallback: { tagline?: string; userCallName?: string; greeting?: string } = {}
+): { tagline: string; userCallName: string; greeting: string } {
+  const sections: Record<string, string[]> = {};
+  let currentKey: string | null = null;
+
+  for (const rawLine of (profileText || '').split(/\r?\n/)) {
+    const match = rawLine.trim().match(SECTION_HEADER_RE);
+    if (match) {
+      const label = (match[1] || match[2] || '').trim().toLowerCase();
+      if (/身份标签|肩書き|tagline/.test(label)) currentKey = 'tagline';
+      else if (/对你的称呼|あなたの呼び方|calls you/.test(label)) currentKey = 'userCallName';
+      else if (/开场白|最初のセリフ|opening greeting|greeting/.test(label)) currentKey = 'greeting';
+      else currentKey = 'other';
+      if (currentKey !== 'other') {
+        sections[currentKey] = match[3]?.trim() ? [match[3].trim()] : [];
+      }
+      continue;
+    }
+    if (currentKey && currentKey !== 'other') {
+      sections[currentKey].push(rawLine);
+    }
+  }
+
+  const pick = (key: 'tagline' | 'userCallName' | 'greeting', fb?: string): string => {
+    if (sections[key]) {
+      const joined = sections[key].join('\n').trim();
+      if (joined) return joined;
+    }
+    return fb ?? '';
+  };
+
+  return {
+    tagline: pick('tagline', fallback.tagline),
+    userCallName: pick('userCallName', fallback.userCallName),
+    greeting: pick('greeting', fallback.greeting),
+  };
+}
+
 export function getDefaultPersonaForModel(
   model: Pick<AvatarModel, 'id' | 'name'>,
   locale: Locale = 'zh'
@@ -165,16 +290,20 @@ export function getDefaultPersonaForModel(
   const builtin = BUILTIN_PERSONA_SEEDS[model.id];
   if (builtin) {
     const seed = builtin[locale] || builtin.zh;
-    return {
+    const base: CharacterPersona = {
       modelId: model.id,
       ...seed,
       updatedAt: 0,
+    };
+    return {
+      ...base,
+      profileText: formatPersonaProfileText(base, locale),
     };
   }
 
   const displayName = cleanModelNameForDisplay(model.name) || (locale === 'en' ? 'Companion' : '角色');
   if (locale === 'en') {
-    return {
+    const base: CharacterPersona = {
       modelId: model.id,
       displayName,
       tagline: 'Custom Animated Character',
@@ -187,9 +316,10 @@ export function getDefaultPersonaForModel(
       sampleDialogue: '',
       updatedAt: 0,
     };
+    return { ...base, profileText: formatPersonaProfileText(base, locale) };
   }
   if (locale === 'ja') {
-    return {
+    const base: CharacterPersona = {
       modelId: model.id,
       displayName,
       tagline: 'カスタムキャラクター',
@@ -202,8 +332,9 @@ export function getDefaultPersonaForModel(
       sampleDialogue: '',
       updatedAt: 0,
     };
+    return { ...base, profileText: formatPersonaProfileText(base, locale) };
   }
-  return {
+  const base: CharacterPersona = {
     modelId: model.id,
     displayName,
     tagline: '自定义立绘角色',
@@ -216,4 +347,5 @@ export function getDefaultPersonaForModel(
     sampleDialogue: '',
     updatedAt: 0,
   };
+  return { ...base, profileText: formatPersonaProfileText(base, locale) };
 }

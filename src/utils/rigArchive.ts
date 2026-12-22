@@ -439,6 +439,21 @@ function normalizeGaze(raw: unknown): GazeTarget | undefined {
   return undefined;
 }
 
+function normalizeChoices(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const cleaned = item.trim();
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    out.push(cleaned);
+    if (out.length >= 3) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 function normalizeBeats(raw: unknown): PerformanceBeat[] | undefined {
   if (!Array.isArray(raw) || raw.length === 0) return undefined;
   const beats: PerformanceBeat[] = [];
@@ -472,7 +487,8 @@ function normalizePersona(raw: any, modelId: string, fallbackName: string): Char
       raw.personality ||
       raw.speakingStyle ||
       raw.backstory ||
-      raw.greeting
+      raw.greeting ||
+      raw.profileText
   );
   if (!hasMeaningfulField) return undefined;
   return {
@@ -486,6 +502,7 @@ function normalizePersona(raw: any, modelId: string, fallbackName: string): Char
     greeting: typeof raw.greeting === 'string' ? raw.greeting : '',
     greetingExpression: normalizeExpression(raw.greetingExpression) || 'normal',
     sampleDialogue: typeof raw.sampleDialogue === 'string' ? raw.sampleDialogue : undefined,
+    profileText: typeof raw.profileText === 'string' ? raw.profileText : undefined,
     updatedAt: normalizeCreatedAt(raw.updatedAt),
   };
 }
@@ -514,6 +531,7 @@ function normalizeChatMessages(raw: any): ChatMessage[] {
       tone: normalizeTone(item.tone),
       gaze: normalizeGaze(item.gaze),
       beats: normalizeBeats(item.beats),
+      choices: normalizeChoices(item.choices),
       timestamp: normalizeCreatedAt(item.timestamp),
     });
   }

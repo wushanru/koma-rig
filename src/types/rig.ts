@@ -233,6 +233,7 @@ export interface CharacterPersona {
   greeting: string;
   greetingExpression?: ExpressionId;
   sampleDialogue?: string;
+  profileText?: string;
   updatedAt: number;
 }
 
@@ -245,6 +246,7 @@ export interface ChatMessage {
   tone?: SpeechTone;
   gaze?: GazeTarget;
   beats?: PerformanceBeat[];
+  choices?: string[];
   timestamp: number;
 }
 

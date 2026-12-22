@@ -377,7 +377,7 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const { imageUrl, modelName, locale } = req.body || {};
+    const { imageUrl, modelName, locale, extraPrompt } = req.body || {};
     if (!imageUrl || typeof imageUrl !== 'string') {
       res.status(400).json({ error: '缺少角色立绘图片。' });
       return;
@@ -388,6 +388,7 @@ export function createApiApp(): express.Express {
         imageUrl,
         modelName: typeof modelName === 'string' ? modelName : undefined,
         locale: locale === 'en' || locale === 'ja' ? locale : 'zh',
+        extraPrompt: typeof extraPrompt === 'string' ? extraPrompt : undefined,
       });
       res.json(result);
     } catch (err: any) {

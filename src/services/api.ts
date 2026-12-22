@@ -558,6 +558,7 @@ export async function generatePersonaApi(
     imageUrl: string;
     modelName?: string;
     locale?: 'zh' | 'en' | 'ja';
+    extraPrompt?: string;
   },
   signal?: AbortSignal
 ): Promise<{ persona: Omit<CharacterPersona, 'modelId' | 'updatedAt'>; model: string }> {

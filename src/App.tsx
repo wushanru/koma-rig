@@ -61,7 +61,10 @@ import {
   getBuiltinPresetById,
   isBuiltinPresetId,
 } from './engine/defaultPreset';
-import { getDefaultPersonaForModel } from './engine/defaultPersonas';
+import {
+  formatPersonaProfileText,
+  getDefaultPersonaForModel,
+} from './engine/defaultPersonas';
 import { Live2DStage, type Live2DStageHandle } from './components/Live2DStage';
 import { PartsLayerRail } from './components/PartsLayerRail';
 import { ParamSidebar } from './components/ParamSidebar';
@@ -85,7 +88,10 @@ import {
   exportHistoryBackupZip,
   importRigFromFile,
 } from './utils/rigArchive';
-import { parseChatStreamDirectives } from './utils/chatDirectiveParser';
+import {
+  buildFallbackChoices,
+  parseChatStreamDirectives,
+} from './utils/chatDirectiveParser';
 import { analyzeSpeechChar, getToneMouthProfile } from './utils/speechChoreographer';
 import { exportRigPsd } from './utils/psdExport';
 import { AudioLipSyncEngine, type LipSyncSource } from './utils/audioLipSync';
@@ -885,7 +891,14 @@ export default function App() {
         loadChatSession(model.id),
       ]);
       if (cancelled) return;
-      setPersona(storedPersona || getDefaultPersonaForModel(model, locale));
+      setPersona(
+        storedPersona
+          ? {
+              ...storedPersona,
+              profileText: formatPersonaProfileText(storedPersona, locale),
+            }
+          : getDefaultPersonaForModel(model, locale)
+      );
       setChatMessages(storedChat?.messages || []);
     })();
 
@@ -932,7 +945,7 @@ export default function App() {
     showToast(t('persona.toastReset'));
   }, [locale, model, showToast, t]);
 
-  const handleGeneratePersonaFromImage = useCallback(async () => {
+  const handleGeneratePersonaFromImage = useCallback(async (extraPrompt?: string) => {
     if (isGeneratingPersona) return;
     setIsGeneratingPersona(true);
     try {
@@ -940,10 +953,12 @@ export default function App() {
         imageUrl: model.sourceImageUrl,
         modelName: getPresetDisplayName(model.id, model.name, true),
         locale,
+        extraPrompt: extraPrompt?.trim() || undefined,
       });
       const next: CharacterPersona = {
         modelId: model.id,
         ...res.persona,
+        profileText: formatPersonaProfileText(res.persona, locale),
         updatedAt: Date.now(),
       };
       setPersona(next);
@@ -1020,6 +1035,7 @@ export default function App() {
       let finalTone: SpeechTone | undefined;
       let finalGaze: GazeTarget | undefined;
       let finalBeats: PerformanceBeat[] = [];
+      let finalChoices: string[] = [];
 
       try {
         await streamCharacterChatApi(
@@ -1037,6 +1053,9 @@ export default function App() {
             finalTone = parsed.tone || finalTone;
             finalGaze = parsed.gaze || finalGaze;
             finalBeats = parsed.beats;
+            if (parsed.choices.length > 0) {
+              finalChoices = parsed.choices;
+            }
 
             const tw = typewriterRef.current;
             if (tw.token === runToken) {
@@ -1056,6 +1075,7 @@ export default function App() {
                       tone: finalTone || m.tone,
                       gaze: finalGaze || m.gaze,
                       beats: parsed.beats.length > 0 ? parsed.beats : m.beats,
+                      choices: parsed.choices.length > 0 ? parsed.choices : m.choices,
                     }
                   : m
               )
@@ -1063,6 +1083,23 @@ export default function App() {
           },
           abortController.signal
         );
+
+        // Finalize with `isFinal: true` (rescues unclosed trailing `[choices:...`) and guarantee 3 clickable choices
+        const finalParsed = parseChatStreamDirectives(rawAccum, { isFinal: true });
+        finalDisplay = finalParsed.displayText || finalDisplay;
+        finalExpr = finalParsed.expression || finalExpr;
+        finalMotion = finalParsed.motion || finalMotion;
+        finalTone = finalParsed.tone || finalTone;
+        finalGaze = finalParsed.gaze || finalGaze;
+        finalBeats = finalParsed.beats.length > 0 ? finalParsed.beats : finalBeats;
+        finalChoices =
+          finalParsed.choices.length > 0
+            ? finalParsed.choices
+            : finalChoices.length > 0
+            ? finalChoices
+            : finalDisplay.trim()
+            ? buildFallbackChoices({ text: finalDisplay, expression: finalExpr, locale })
+            : [];
 
         const finalizedMessages = [
           ...baseHistory,
@@ -1074,6 +1111,7 @@ export default function App() {
             tone: finalTone,
             gaze: finalGaze,
             beats: finalBeats.length > 0 ? finalBeats : undefined,
+            choices: finalChoices.length > 0 ? finalChoices : undefined,
           },
         ].filter((m) => m.content.trim().length > 0);
         setChatMessages(finalizedMessages);
@@ -1089,18 +1127,29 @@ export default function App() {
         }
       } catch (err: any) {
         if (abortController.signal.aborted) {
+          const finalParsed = parseChatStreamDirectives(rawAccum, { isFinal: true });
+          const keptDisplay = finalParsed.displayText || finalDisplay;
+          const keptChoices =
+            finalParsed.choices.length > 0
+              ? finalParsed.choices
+              : finalChoices.length > 0
+              ? finalChoices
+              : keptDisplay.trim()
+              ? buildFallbackChoices({ text: keptDisplay, expression: finalParsed.expression || finalExpr, locale })
+              : [];
           const kept = [
             ...baseHistory,
-            ...(finalDisplay.trim()
+            ...(keptDisplay.trim()
               ? [
                   {
                     ...placeholder,
-                    content: finalDisplay,
-                    expression: finalExpr,
-                    motion: finalMotion,
-                    tone: finalTone,
-                    gaze: finalGaze,
-                    beats: finalBeats.length > 0 ? finalBeats : undefined,
+                    content: keptDisplay,
+                    expression: finalParsed.expression || finalExpr,
+                    motion: finalParsed.motion || finalMotion,
+                    tone: finalParsed.tone || finalTone,
+                    gaze: finalParsed.gaze || finalGaze,
+                    beats: finalParsed.beats.length > 0 ? finalParsed.beats : finalBeats.length > 0 ? finalBeats : undefined,
+                    choices: keptChoices.length > 0 ? keptChoices : undefined,
                   },
                 ]
               : []),
@@ -1605,7 +1654,13 @@ export default function App() {
           }
           await refreshHistoryLists();
           applyModelToStage(imported);
-          if (impPersona) setPersona({ ...impPersona, modelId: imported.id });
+          if (impPersona) {
+            setPersona({
+              ...impPersona,
+              modelId: imported.id,
+              profileText: formatPersonaProfileText(impPersona, locale),
+            });
+          }
           if (impChat) setChatMessages(impChat);
           setHistoryOpen(false);
           const memSuffix =

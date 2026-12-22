@@ -171,6 +171,7 @@ export async function generatePersonaFromImage(
     imageUrl: string;
     modelName?: string;
     locale?: ChatLocale;
+    extraPrompt?: string;
   }
 ): Promise<{ persona: Omit<CharacterPersona, 'modelId' | 'updatedAt'>; model: string }> {
   const resolved = resolveEffectiveModels(cfg);
@@ -188,9 +189,15 @@ export async function generatePersonaFromImage(
     ? `Reference asset name (may be adjusted to a natural character name): "${args.modelName.trim()}"`
     : 'Invent a fitting, memorable character name.';
 
+  const extra = args.extraPrompt?.trim();
+  const extraHint = extra
+    ? `HIGH-PRIORITY USER REQUIREMENTS (MUST strictly honor and blend seamlessly with the illustration):\n${extra}`
+    : '';
+
   const prompt = [
     'Analyze this 2D anime/VTuber character illustration (hair, eyes, outfit, accessories, facial vibe, color palette).',
     'Design a vivid, charming interactive roleplay persona tailored specifically to how the character looks.',
+    extraHint,
     nameHint,
     langHint,
     'Return ONLY a single valid JSON object with these exact keys:',
@@ -205,11 +212,52 @@ export async function generatePersonaFromImage(
     '  "greetingExpression": "one of: normal | tsun | blush | wink | surprised | sleepy",',
     '  "sampleDialogue": "a brief 2-line example dialogue showing the character voice"',
     '}',
-  ].join('\n');
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const buildProfileText = (
+    p: Omit<CharacterPersona, 'modelId' | 'updatedAt'>
+  ): string => {
+    if (locale === 'en') {
+      const blocks = [
+        `Tagline: ${p.tagline}`,
+        `Calls You: ${p.userCallName}`,
+        `Personality: ${p.personality}`,
+        `Speaking Style: ${p.speakingStyle}`,
+        `Backstory & Likes: ${p.backstory}`,
+        `Opening Greeting: ${p.greeting}`,
+      ];
+      if (p.sampleDialogue) blocks.push(`Sample Dialogue:\n${p.sampleDialogue}`);
+      return blocks.join('\n\n');
+    }
+    if (locale === 'ja') {
+      const blocks = [
+        `【肩書き・タグ】${p.tagline}`,
+        `【あなたの呼び方】${p.userCallName}`,
+        `【性格】${p.personality}`,
+        `【口調・口癖】${p.speakingStyle}`,
+        `【背景・好きなもの】${p.backstory}`,
+        `【最初のセリフ】${p.greeting}`,
+      ];
+      if (p.sampleDialogue) blocks.push(`【サンプル会話】\n${p.sampleDialogue}`);
+      return blocks.join('\n\n');
+    }
+    const blocks = [
+      `【身份标签】${p.tagline}`,
+      `【对你的称呼】${p.userCallName}`,
+      `【性格特征】${p.personality}`,
+      `【说话风格】${p.speakingStyle}`,
+      `【背景与喜好】${p.backstory}`,
+      `【开场白】${p.greeting}`,
+    ];
+    if (p.sampleDialogue) blocks.push(`【示例对话】\n${p.sampleDialogue}`);
+    return blocks.join('\n\n');
+  };
 
   const parseResult = (rawText: string): Omit<CharacterPersona, 'modelId' | 'updatedAt'> => {
     const obj = extractJsonObject(rawText);
-    return {
+    const parsed: Omit<CharacterPersona, 'modelId' | 'updatedAt'> = {
       displayName: cleanStr(obj.displayName, args.modelName?.trim() || 'Character'),
       tagline: cleanStr(obj.tagline),
       personality: cleanStr(obj.personality),
@@ -219,6 +267,10 @@ export async function generatePersonaFromImage(
       greeting: cleanStr(obj.greeting),
       greetingExpression: normalizeExpression(obj.greetingExpression),
       sampleDialogue: cleanStr(obj.sampleDialogue),
+    };
+    return {
+      ...parsed,
+      profileText: buildProfileText(parsed),
     };
   };
 
@@ -340,18 +392,25 @@ function buildRoleplaySystemPrompt(persona: CharacterPersona, locale: ChatLocale
 
   const example =
     locale === 'en'
-      ? 'Example: `[expr:tsun][motion:shake][tone:normal][gaze:away] H-Hey, it\'s not like I waited for you! [expr:blush][motion:shy][tone:soft][gaze:down] ...Well, maybe just a little.`'
+      ? 'Example: `[expr:tsun][motion:shake][tone:normal][gaze:away] H-Hey, it\'s not like I waited for you! [expr:blush][motion:shy][tone:soft][gaze:down] ...Well, maybe just a little. [choices:Really? I missed you too|Still won\'t admit it?|*gently pats your head*]`'
       : locale === 'ja'
-      ? '例：`[expr:tsun][motion:shake][tone:normal][gaze:away] べ、別に待ってたわけじゃないわよ！[expr:blush][motion:shy][tone:soft][gaze:down] ……ほんの少しだけ、だけどね。`'
-      : '示例：`[expr:tsun][motion:shake][tone:normal][gaze:away] 哼、才不是特意在等你呢！[expr:blush][motion:shy][tone:soft][gaze:down] ……不过、你平安来了就好。`';
+      ? '例：`[expr:tsun][motion:shake][tone:normal][gaze:away] べ、別に待ってたわけじゃないわよ！[expr:blush][motion:shy][tone:soft][gaze:down] ……ほんの少しだけ、だけどね。[choices:本当？僕も会いたかったよ|素直じゃないなぁ|（そっと頭をなでる）]`'
+      : '示例：`[expr:tsun][motion:shake][tone:normal][gaze:away] 哼、才不是特意在等你呢！[expr:blush][motion:shy][tone:soft][gaze:down] ……不过、你平安来了就好。[choices:真的吗？我也很想你|嘴上不承认呢|（轻轻摸摸你的头）]`';
+
+  const profileBlock = persona.profileText?.trim()
+    ? [`Character Profile (OC Sheet):`, persona.profileText.trim()]
+    : [
+        persona.tagline ? `Tagline: ${persona.tagline}` : '',
+        persona.personality ? `Personality: ${persona.personality}` : '',
+        persona.speakingStyle ? `Speaking style & quirks: ${persona.speakingStyle}` : '',
+        persona.backstory ? `Backstory & interests: ${persona.backstory}` : '',
+        persona.userCallName ? `How you address the user: "${persona.userCallName}"` : '',
+        persona.sampleDialogue ? `Example dialogue for voice reference:\n${persona.sampleDialogue}` : '',
+      ];
 
   const sections: string[] = [
-    `You are roleplaying as "${persona.displayName}"${persona.tagline ? ` (${persona.tagline})` : ''} on a live 2D visual-novel (Galgame) stage.`,
-    persona.personality ? `Personality: ${persona.personality}` : '',
-    persona.speakingStyle ? `Speaking style & quirks: ${persona.speakingStyle}` : '',
-    persona.backstory ? `Backstory & interests: ${persona.backstory}` : '',
-    persona.userCallName ? `How you address the user: "${persona.userCallName}"` : '',
-    persona.sampleDialogue ? `Example dialogue for voice reference:\n${persona.sampleDialogue}` : '',
+    `You are roleplaying as "${persona.displayName}" on a live 2D visual-novel (Galgame) stage.`,
+    ...profileBlock,
     '',
     'LIVE2D CHOREOGRAPHY & ACTING PROTOCOL (STRICT):',
     'You directly puppeteer the character\'s face, body motion, mouth intensity, and eye gaze using inline stage tags.',
@@ -391,6 +450,16 @@ function buildRoleplaySystemPrompt(persona: CharacterPersona, locale: ChatLocale
     '- If you include a brief silent action description, wrap it in parentheses `（...）` or asterisks `*...*` so the character closes her mouth while performing that silent action.',
     '- NEVER invent unsupported tag names, NEVER explain or mention tags, NEVER mention being an AI or language model, NEVER wrap the whole reply in quotes or JSON.',
     `- ${langRule}`,
+    '',
+    '5. `[choices:<player_reply_1>|<player_reply_2>|<player_reply_3>]` — MANDATORY AT THE VERY END OF EVERY REPLY:',
+    '   - Write EXACTLY 3 short, context-specific replies from the **USER / PLAYER\'s perspective speaking TO the character** (NEVER write the character\'s own lines!).',
+    '   - Each option should sound like something the user actually taps to reply to what you just said (e.g. affectionate response, curious follow-up question, or playful tease/action).',
+    '   - Separate the 3 options with `|`, NO numbering prefixes (`1.`, `2.`), keep each option concise (under ~16 chars in CJK or ~8 words in English).',
+    locale === 'en'
+      ? '   - Perspective check: write what the PLAYER says TO you (e.g. "Promise you won\'t take it off?"), NOT what you say to the player!'
+      : locale === 'ja'
+      ? '   - 視点チェック：3つは必ず「プレイヤーからキャラへ返す言葉」（例：「ずっと外さないでね？」）にし、キャラ自身のセリフにしないこと！'
+      : '   - 视角要求：3个选项必须是「用户/玩家对角色说的话」（例如“那你以后别摘下来哦”），绝对不能写成角色自己的台词！',
     example,
   ];
 
@@ -425,20 +494,40 @@ export async function streamCharacterChat(
     return;
   }
 
+  // Append a concise hidden format anchor directly to the latest user turn sent upstream
+  // (never stored in DB or shown in UI) so relays/models that ignore mid-history system messages
+  // still reliably emit `[expr:...][motion:...]` and 3 user-perspective `[choices:...|...|...]`.
+  const formatReminder =
+    locale === 'en'
+      ? '\n\n(Format requirement: start with [expr:...][motion:...][tone:...][gaze:...] and end with [choices:player reply 1|player reply 2|player reply 3] — all 3 written as what the USER says TO the character.)'
+      : locale === 'ja'
+      ? '\n\n（形式指定：冒頭に [expr:...][motion:...][tone:...][gaze:...] を付け、末尾に必ず [choices:プレイヤーの返答1|プレイヤーの返答2|プレイヤーの返答3] を付けること。3つとも「ユーザーからキャラへ言うセリフ」にする。）'
+      : '\n\n（系统格式要求：回复开头带 [expr:...][motion:...][tone:...][gaze:...]，结尾必须附带 [choices:玩家回复1|玩家回复2|玩家回复3]，3条都必须是「用户对角色说的话」，紧扣你刚说的内容）';
+
+  const anchoredHistory = history.map((m, idx) =>
+    idx === history.length - 1 && m.role === 'user'
+      ? { ...m, content: `${m.content}${formatReminder}` }
+      : m
+  );
+
   if (resolved.protocol === 'gemini') {
     const ai = createGeminiClient(cfg);
-    const contents = history.map((m) => ({
+    const contents = anchoredHistory.map((m) => ({
       role: m.role === 'assistant' ? 'model' : 'user',
       parts: [{ text: m.content }],
     }));
 
     const runGeminiStream = async (modelId: string) => {
       let emitted = false;
+      const systemInstruction =
+        history.length > 1
+          ? `${systemPrompt}\n\nIMPORTANT REMINDER FOR THIS TURN: Regardless of earlier plain-text messages in history, ALWAYS start your reply with [expr:...][motion:...][tone:...][gaze:...] and ALWAYS end your reply with [choices:opt1|opt2|opt3] (3 concise clickable user replies separated by |).`
+          : systemPrompt;
       const stream = await ai.models.generateContentStream({
         model: modelId,
         contents,
         config: {
-          systemInstruction: systemPrompt,
+          systemInstruction,
           temperature: 0.85,
         },
       });
@@ -485,7 +574,7 @@ export async function streamCharacterChat(
   const endpoint = normalizeRelayEndpoint(resolved.baseUrl, '/chat/completions');
   const relayMessages = [
     { role: 'system', content: systemPrompt },
-    ...history.map((m) => ({ role: m.role, content: m.content })),
+    ...anchoredHistory.map((m) => ({ role: m.role, content: m.content })),
   ];
 
   const runRelayStream = async (modelId: string): Promise<{ emitted: boolean }> => {

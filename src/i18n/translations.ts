@@ -495,6 +495,13 @@ export const TRANSLATIONS = {
     'persona.toastGenerated': '已根据立绘生成「{name}」的人设',
     'persona.toastReset': '已恢复默认人设',
     'persona.toastGenFailed': 'AI 生成人设失败：{error}',
+    'persona.extraPromptLabel': '追加条件（可选）',
+    'persona.extraPromptPh': '输入特殊要求，例如：傲娇毒舌、暗恋用户、甜品店店长、古风师姐…',
+    'persona.profileTextLabel': 'OC 人设设定',
+    'persona.profileTextPh': '可直接粘贴或编写完整 OC 设定，也可点击右上角「插入模板」按格式填写…',
+    'persona.insertTemplate': '插入模板',
+    'persona.insertTemplateTitle': '插入标准 OC 格式模板',
+    'persona.charCount': '{count} 字',
 
     // Galgame Chat Overlay
     'chat.you': '你',
@@ -1017,6 +1024,13 @@ export const TRANSLATIONS = {
     'persona.toastGenerated': 'Generated persona for "{name}"',
     'persona.toastReset': 'Restored default persona',
     'persona.toastGenFailed': 'Persona generation failed: {error}',
+    'persona.extraPromptLabel': 'Extra Requirements (optional)',
+    'persona.extraPromptPh': 'Add special traits or direction, e.g. tsundere baker, secretly shy, royal knight…',
+    'persona.profileTextLabel': 'OC Persona Sheet',
+    'persona.profileTextPh': 'Write or paste your full OC lore here, or click "Template" to insert a structured format…',
+    'persona.insertTemplate': 'Template',
+    'persona.insertTemplateTitle': 'Insert structured OC template',
+    'persona.charCount': '{count} chars',
 
     // Galgame Chat Overlay
     'chat.you': 'You',
@@ -1539,6 +1553,13 @@ export const TRANSLATIONS = {
     'persona.toastGenerated': '立ち絵から「{name}」の設定を生成しました',
     'persona.toastReset': 'デフォルト設定に戻しました',
     'persona.toastGenFailed': '設定の生成に失敗しました：{error}',
+    'persona.extraPromptLabel': '追加条件（任意）',
+    'persona.extraPromptPh': '例：ツンデレ毒舌、幼なじみ、お菓子屋さん、おっとりした先輩…',
+    'persona.profileTextLabel': 'OC キャラ設定',
+    'persona.profileTextPh': 'OC設定を自由に入力・貼り付けできます。「テンプレ」で書式を挿入することも可能です…',
+    'persona.insertTemplate': 'テンプレ',
+    'persona.insertTemplateTitle': 'OC設定テンプレートを挿入',
+    'persona.charCount': '{count} 文字',
 
     // Galgame Chat Overlay
     'chat.you': 'あなた',

@@ -459,7 +459,7 @@ export default {
       const errMsg = validateConfig(cfg);
       if (errMsg) return jsonResponse({ error: errMsg }, 401);
 
-      const { imageUrl, modelName, locale } = body;
+      const { imageUrl, modelName, locale, extraPrompt } = body;
       if (!imageUrl || typeof imageUrl !== 'string') {
         return jsonResponse({ error: '缺少角色立绘图片。' }, 400);
       }
@@ -469,6 +469,7 @@ export default {
           imageUrl,
           modelName: typeof modelName === 'string' ? modelName : undefined,
           locale: locale === 'en' || locale === 'ja' ? locale : 'zh',
+          extraPrompt: typeof extraPrompt === 'string' ? extraPrompt : undefined,
         });
         return jsonResponse(result);
       } catch (err: any) {
