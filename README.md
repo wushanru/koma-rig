@@ -5,6 +5,8 @@
 **AI 2D 插画自动拆件与实时绑骨工作台**  
 *AI-Powered 2D Character Layer Decomposition, Real-Time Rigging & Physics Workbench*
 
+**简体中文** · [English](./README.en.md) · [日本語](./README.ja.md)
+
 [![Live Demo](https://img.shields.io/badge/Live_Demo-koma.vibeshell.ai-F38020?logo=cloudflare&logoColor=white)](https://koma.vibeshell.ai)
 [![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=white)](https://react.dev/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-7-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
